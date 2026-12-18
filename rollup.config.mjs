@@ -9,6 +9,8 @@ import esbuild from 'rollup-plugin-esbuild'
 const extensions = ['.js', '.ts', '.tsx']
 const { root } = path.parse(process.cwd())
 export const entries = [
+  { find: /.*\/chozoh\/vanilla\.ts$/, replacement: 'zustand/chozoh/vanilla' },
+  { find: /.*\/chozoh\/react\.ts$/, replacement: 'zustand/chozoh/react' },
   { find: /.*\/vanilla\/shallow\.ts$/, replacement: 'zustand/vanilla/shallow' },
   { find: /.*\/react\/shallow\.ts$/, replacement: 'zustand/react/shallow' },
   { find: /.*\/vanilla\.ts$/, replacement: 'zustand/vanilla' },
