@@ -1,5 +1,6 @@
 import React, { Suspense, act, use, useState } from 'react'
-import { createRoot } from 'react-dom/client'
+import { createRoot, hydrateRoot } from 'react-dom/client'
+import { renderToString } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { action, box, derive, useDerived } from 'zustand/chozoh'
 import type { Box } from 'zustand/chozoh'
@@ -180,5 +181,70 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     await act(async () => setter<string>(locale)('fr'))
     expect(view).toHaveTextContent('fr: user 1')
     expect(requests).toEqual([1])
+  })
+
+  it('shows the inner value’s result when an outer value remounts', async () => {
+    const requests: number[] = []
+    const fetchUser = (id: number) => {
+      const n = requests.push(id)
+      return Promise.resolve(`user ${id} #${n}`)
+    }
+    const userId = box(1)
+    const user = derive(async (get) => fetchUser(get(userId)))
+    const alias = derive((get) => get(user))
+    let showAlias = (_show: boolean) => {}
+    const User = () => <p>{use(useDerived(user))}</p>
+    const Alias = () => <p>alias {use(useDerived(alias))}</p>
+    const App = () => {
+      const [show, setShow] = useState(true)
+      showAlias = setShow
+      return (
+        <>
+          <User />
+          {show && <Alias />}
+        </>
+      )
+    }
+    const view = await mount(
+      <Suspense fallback={<p>loading</p>}>
+        <App />
+      </Suspense>,
+    )
+    expect(view).toHaveTextContent('user 1 #1alias user 1 #1')
+    await act(async () => showAlias(false))
+    await act(async () => setter<number>(userId)(2))
+    await act(async () => setter<number>(userId)(1))
+    expect(view).toHaveTextContent('user 1 #3')
+    await act(async () => showAlias(true))
+    expect(view).toHaveTextContent('user 1 #3alias user 1 #3')
+    expect(requests).toEqual([1, 2, 1])
+  })
+
+  it('never shares a module-level result between server requests', () => {
+    const count = box(1)
+    let runs = 0
+    const label = derive((get) => `${get(count)}:${++runs}`)
+    const Label = () => <p>{useDerived(label)}</p>
+    expect(renderToString(<Label />)).toBe('<p>1:1</p>')
+    expect(renderToString(<Label />)).toBe('<p>1:2</p>')
+  })
+
+  it('hydrates a derived value from initial values, then shows the latest', async () => {
+    const count = box(1)
+    const doubled = derive((get) => get(count) * 2)
+    const Doubled = () => <p>{useDerived(doubled)}</p>
+    const container = document.createElement('div')
+    container.innerHTML = renderToString(<Doubled />)
+    // A value loaded on the client before hydration, as withStorage does.
+    setter<number>(count)(5)
+    const errors: unknown[] = []
+    await act(async () => {
+      const root = hydrateRoot(container, <Doubled />, {
+        onRecoverableError: (error) => errors.push(error),
+      })
+      roots.push(() => root.unmount())
+    })
+    expect(errors).toEqual([])
+    expect(container).toHaveTextContent('10')
   })
 })

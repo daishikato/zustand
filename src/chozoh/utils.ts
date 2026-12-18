@@ -86,6 +86,13 @@ export function createJSONStorage(
 
 let defaultStorage: Storage<unknown> | undefined
 
+// The keys each box is already stored under, so a second call does nothing.
+const attachedKeys = new WeakMap<object, Set<string>>()
+// Stops listening to storage once a box is garbage-collected.
+const unsubscribeWhenCollected = new FinalizationRegistry<() => void>(
+  (unsubscribe) => unsubscribe(),
+)
+
 /**
  * Loads `box` from storage now, and saves every later change. With a schema,
  * stored data is validated, and invalid data leaves the box as it is.
@@ -109,6 +116,14 @@ export function withStorage<T>(
     storage?: Storage<unknown>
   } = {},
 ): Box<T> {
+  let keys = attachedKeys.get(box)
+  if (!keys) {
+    attachedKeys.set(box, (keys = new Set()))
+  }
+  if (keys.has(key)) {
+    return box
+  }
+  keys.add(key)
   const storage = options.storage ?? (defaultStorage ||= createJSONStorage())
   const { schema } = options
 
@@ -132,11 +147,13 @@ export function withStorage<T>(
 
   // A value just loaded from storage is not saved back.
   let skip: { value: T } | undefined
-  const load = action((get, set) => {
+  // Takes the box as an argument, so the storage listener below doesn't keep
+  // the box alive.
+  const load = action((get, set, target: Box<T>) => {
     const loaded = read()
-    if (loaded && !Object.is(get(box), loaded.value)) {
+    if (loaded && !Object.is(get(target), loaded.value)) {
       skip = loaded
-      set(box, loaded.value)
+      set(target, loaded.value)
     }
   })
 
@@ -147,7 +164,16 @@ export function withStorage<T>(
       storage.setItem(key, value)
     }
   })
-  storage.subscribe?.(key, load)
-  load()
+  const ref = new WeakRef(box)
+  const unsubscribe = storage.subscribe?.(key, () => {
+    const target = ref.deref()
+    if (target) {
+      load(target)
+    }
+  })
+  if (unsubscribe) {
+    unsubscribeWhenCollected.register(box, unsubscribe)
+  }
+  load(box)
   return box
 }

@@ -20,13 +20,14 @@ type Entry = {
   readonly nested: readonly Entry[]
   readonly result: unknown
 }
+type ReadBox = (box: Box<unknown>) => unknown
+type ReadDerived = (derived: DerivedImpl) => Entry
 type DerivedImpl = {
   _committed: Entry | undefined
   _latest: Entry | undefined
-  _compute(
-    readBox: (box: Box<unknown>) => unknown,
-    readDerived: (derived: DerivedImpl) => Entry,
-  ): Entry
+  _compute(readBox: ReadBox, readDerived: ReadDerived): Entry
+  _isCurrent(entry: Entry, readBox: ReadBox, readDerived: ReadDerived): boolean
+  _keepIfLatest(entry: Entry): void
 }
 
 const reactSet = new WeakMap<object, ReactStore['set']>()
@@ -67,39 +68,32 @@ const resultsInFlight: (derived: object) => Entry[] = React.cache(
 )
 const IN_FLIGHT_LIMIT = 2
 
-// Finds a result whose sources match this render's version, or computes one.
+// Finds a result that holds for this render's version, or computes one.
 // Every `use` call here runs while `useDerived` runs.
 function useEntry(derived: DerivedImpl): Entry {
   // Each box is read with `use` once per call.
   const reads = new Map<Box<unknown>, unknown>()
-  const inFlight = resultsInFlight(derived)
-  candidates: for (const candidate of [
-    derived._committed,
-    derived._latest,
-    ...inFlight,
-  ]) {
-    if (!candidate) {
-      continue
-    }
-    // Re-read the recorded sources at this render's version.
-    for (const [source, value] of candidate.sources) {
-      if (!reads.has(source)) {
-        reads.set(source, React.use(source))
-      }
-      if (!Object.is(reads.get(source), value)) {
-        continue candidates
-      }
-    }
-    return candidate
-  }
-  const entry = derived._compute((source) => {
+  const useRead = (source: Box<unknown>): unknown => {
     if (!reads.has(source)) {
       reads.set(source, React.use(source))
     }
     return reads.get(source)
-  }, useEntry)
+  }
+  const inFlight = resultsInFlight(derived)
+  for (const candidate of [derived._committed, derived._latest, ...inFlight]) {
+    if (candidate && derived._isCurrent(candidate, useRead, useEntry)) {
+      return candidate
+    }
+  }
+  const entry = derived._compute(useRead, useEntry)
   if (inFlight.push(entry) > IN_FLIGHT_LIMIT) {
     inFlight.shift()
+  }
+  // Effects never run on the server, so a server render never commits. Only
+  // a value that has committed keeps a render's result, which keeps
+  // module-level values from sharing results across server requests.
+  if (derived._committed) {
+    derived._keepIfLatest(entry)
   }
   return entry
 }
@@ -112,7 +106,7 @@ const commit = (entry: Entry): void => {
 /**
  * Reads a derived value in render. Sources are read with `use`, so the result
  * matches the version this render shows. Results are shared across components,
- * and the one on screen is kept until its sources change.
+ * and the last committed one is kept until its sources change.
  */
 export function useDerived<T>(derived: Derived<T>): T {
   const entry = useEntry(derived as unknown as DerivedImpl)

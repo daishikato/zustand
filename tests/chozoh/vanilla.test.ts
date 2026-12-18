@@ -5,6 +5,7 @@ import {
   subscribe,
   unstable_bindBoxApi,
 } from 'zustand/chozoh/vanilla'
+import type { Derived } from 'zustand/chozoh/vanilla'
 
 const writes: [object, unknown][] = []
 // A host that records what it is sent, standing in for React's store.
@@ -141,6 +142,29 @@ describe('subscribe', () => {
     subscribe(b, (value) => seen.push(`b:${value}`))
     action((_get, set) => set(a, 1))()
     expect(seen).toEqual(['a:1', 'a done', 'b:10'])
+  })
+
+  it('calls each callback once per action, with that action’s result', () => {
+    const count = box(0)
+    const increment = action((get, set) => set(count, get(count) + 1))
+    const readCount = action((get) => get(count))
+    const doubled = derive((get) => get(count) * 2)
+    const first: number[] = []
+    const second: string[] = []
+    const derivedSeen: number[] = []
+    subscribe(count, (value) => {
+      first.push(value)
+      if (value === 1) {
+        increment()
+      }
+    })
+    subscribe(count, (value) => second.push(`${value}/${readCount()}`))
+    subscribe(doubled, (value) => derivedSeen.push(value))
+    increment()
+    // The increment() in the first callback is its own action.
+    expect(first).toEqual([1, 2])
+    expect(second).toEqual(['1/2', '2/2'])
+    expect(derivedSeen).toEqual([2, 4])
   })
 
   it('skips callbacks removed during a pass and defers ones added', () => {
@@ -311,6 +335,47 @@ describe('derive', () => {
     expect(() => set(-1)).toThrow('negative')
     set(2)
     expect(seen).toEqual([2])
+  })
+
+  it('recomputes when a nested value has a newer result for the same values', () => {
+    const id = box(1)
+    let fetches = 0
+    const user = derive((get) => ({ id: get(id), fetch: ++fetches }))
+    const alias = derive((get) => get(user))
+    const read = action(
+      (get, _set, source: Derived<{ id: number; fetch: number }>) =>
+        get(source),
+    )
+    const setId = action((_get, set, value: number) => set(id, value))
+    read(alias)
+    setId(2)
+    read(user)
+    setId(1)
+    expect(read(alias)).toBe(read(user))
+    expect(fetches).toBe(3)
+  })
+
+  it('retries a subscribed value when a box a failed run read changes', () => {
+    const selected = box(false)
+    const a = box(1)
+    const b = box(0)
+    const result = derive((get) => {
+      if (!get(selected)) {
+        return get(a)
+      }
+      const value = get(b)
+      if (value === 0) {
+        throw new Error('Invalid value')
+      }
+      return value
+    })
+    const seen: number[] = []
+    subscribe(result, (value) => seen.push(value))
+    const select = action((_get, set) => set(selected, true))
+    const setB = action((_get, set, value: number) => set(b, value))
+    expect(select).toThrow('Invalid value')
+    setB(5)
+    expect(seen).toEqual([5])
   })
 
   it('throws on a cycle', () => {

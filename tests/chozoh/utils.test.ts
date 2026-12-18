@@ -105,6 +105,40 @@ describe('withStorage', () => {
   })
 })
 
+describe('withStorage lifetime', () => {
+  it('does nothing when called again for the same box and key', () => {
+    const { storage } = createMemoryStorage<number>()
+    const subscribeToStorage = vi.spyOn(storage, 'subscribe')
+    const count = box(0)
+    withStorage(count, 'count', { storage })
+    withStorage(count, 'count', { storage })
+    write(count, 1)
+    expect(storage.setItem).toHaveBeenCalledTimes(1)
+    expect(subscribeToStorage).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds the box weakly in the storage listener', () => {
+    const { storage, changeFromOutside } = createMemoryStorage<number>()
+    const count = box(0)
+    // A WeakRef whose box has been collected.
+    vi.stubGlobal(
+      'WeakRef',
+      class {
+        deref() {
+          return undefined
+        }
+      },
+    )
+    try {
+      withStorage(count, 'count', { storage })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    changeFromOutside('count', 3)
+    expect(read(count)).toBe(0)
+  })
+})
+
 describe('createJSONStorage', () => {
   it('reads and writes JSON in localStorage', () => {
     localStorage.setItem('json', JSON.stringify({ n: 1 }))

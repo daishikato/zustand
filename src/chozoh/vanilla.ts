@@ -29,27 +29,34 @@ type Entry = {
 // What a derived value holds. Bindings read these fields; they are not part
 // of the public API.
 type DerivedImpl = {
-  // The result the screen shows, written by a binding on commit.
+  // The last committed result, written by a binding on commit.
   _committed: Entry | undefined
-  // The result most recently computed from the latest box values, in render
-  // or outside it. At rest it is the same result as _committed.
+  // The result most recently computed from the latest box values. At rest it
+  // is the same result as _committed.
   _latest: Entry | undefined
-  _compute(
-    readBox: (box: AnyBox) => unknown,
-    readDerived: (derived: DerivedImpl) => Entry,
-  ): Entry
+  _compute(readBox: ReadBox, readDerived: ReadDerived): Entry
+  // Whether entry still holds for these reads: every box it read has the same
+  // value, and every nested derived value gives the same result.
+  _isCurrent(entry: Entry, readBox: ReadBox, readDerived: ReadDerived): boolean
+  // Keeps entry in _latest if it was computed from the latest box values.
+  _keepIfLatest(entry: Entry): void
 }
+type ReadBox = (box: AnyBox) => unknown
+type ReadDerived = (derived: DerivedImpl) => Entry
+type Listener = (value: unknown) => void
 
 type BoxState = {
   value: unknown
   readonly write: (host: object, value: unknown) => void
-  readonly listeners: Set<(value: unknown) => void>
+  readonly listeners: Set<Listener>
 }
 
 type DerivedSubscription = {
-  entry: Entry
+  // The boxes the current result read. After a failed recompute, also the
+  // boxes the failed run read, so a change to any of them retries it.
+  boxes: Set<AnyBox>
   value: unknown
-  readonly listeners: Set<(value: unknown) => void>
+  readonly listeners: Set<Listener>
 }
 
 const boxStates = new WeakMap<object, BoxState>()
@@ -107,6 +114,10 @@ const reportLater = (error: unknown) => {
   })
 }
 
+// While a subscription recomputes, the boxes that failed computations read
+// before they threw.
+let failedReads: AnyBox[] | undefined
+
 const flush = () => {
   flushing = true
   let hasError = false
@@ -118,53 +129,48 @@ const flush = () => {
     }
   }
   try {
-    // A callback may run an action. Its changes are handled in another pass.
+    // Each pass calls every callback at most once, with the values at the
+    // start of the pass. An action that a callback runs is notified in the
+    // next pass, as its own action.
     while (changedBoxes.size) {
+      // Listeners as they are now, the value to send, and the live set, so a
+      // callback removed during the pass is skipped.
+      const calls: [Listener[], unknown, Set<Listener>][] = []
       const changed = new Set<AnyBox>()
       for (const [box, before] of changedBoxes) {
-        if (!Object.is(getBoxState(box).value, before)) {
+        const { value, listeners } = getBoxState(box)
+        if (!Object.is(value, before)) {
           changed.add(box)
+          calls.push([[...listeners], value, listeners])
         }
       }
       changedBoxes.clear()
-      if (!changed.size) {
-        continue
-      }
-      for (const box of changed) {
-        const { listeners } = getBoxState(box)
-        for (const listener of [...listeners]) {
-          if (listeners.has(listener)) {
-            try {
-              listener(getBoxState(box).value)
-            } catch (error) {
-              report(error)
-            }
-          }
-        }
-      }
       for (const [derived, subscription] of [...derivedSubscriptions]) {
-        if (
-          derivedSubscriptions.get(derived) !== subscription ||
-          !subscription.entry.sources.some(([box]) => changed.has(box))
-        ) {
+        if (![...subscription.boxes].some((box) => changed.has(box))) {
           continue
         }
-        let entry: Entry
+        failedReads = []
         try {
-          entry = readLatestEntry(derived)
+          const entry = readLatestEntry(derived)
+          subscription.boxes = new Set(entry.sources.map(([box]) => box))
+          if (!Object.is(entry.result, subscription.value)) {
+            subscription.value = entry.result
+            const { listeners } = subscription
+            calls.push([[...listeners], entry.result, listeners])
+          }
         } catch (error) {
+          // Keep the previous result, and retry when anything read changes.
+          failedReads.forEach((box) => subscription.boxes.add(box))
           report(error)
-          continue
+        } finally {
+          failedReads = undefined
         }
-        if (Object.is(entry.result, subscription.value)) {
-          continue
-        }
-        subscription.value = entry.result
-        const { listeners } = subscription
-        for (const listener of [...listeners]) {
+      }
+      for (const [snapshot, value, listeners] of calls) {
+        for (const listener of snapshot) {
           if (listeners.has(listener)) {
             try {
-              listener(subscription.value)
+              listener(value)
             } catch (error) {
               report(error)
             }
@@ -204,18 +210,31 @@ const ignoreRejection = (result: unknown) => {
   }
 }
 
-// Reuses the result on screen or the latest one when its sources match the
+const isCurrent = (
+  entry: Entry,
+  readBox: ReadBox,
+  readDerived: ReadDerived,
+): boolean =>
+  entry.sources.every(([box, value]) => Object.is(readBox(box), value)) &&
+  // Same box values can still mean a newer nested result, computed while
+  // this one was not read; then this result is stale.
+  entry.nested.every((inner) => readDerived(inner.owner) === inner)
+
+const keepIfLatest = (entry: Entry): void => {
+  if (matchesLatest(entry)) {
+    entry.owner._latest = entry
+  }
+}
+
+// Reuses the last committed or the latest result while it holds for the
 // latest values; otherwise computes a new one.
 const readLatestEntry = (derived: DerivedImpl): Entry => {
   const entry =
     [derived._committed, derived._latest].find(
-      (candidate) => candidate && matchesLatest(candidate),
+      (candidate) =>
+        candidate && isCurrent(candidate, readLatestBox, readLatestEntry),
     ) || derived._compute(readLatestBox, readLatestEntry)
   derived._latest = entry
-  const subscription = derivedSubscriptions.get(derived)
-  if (subscription) {
-    subscription.entry = entry
-  }
   return entry
 }
 
@@ -297,16 +316,16 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
         }
         entry = { owner: derived, sources, nested, result }
       } catch (error) {
+        failedReads?.push(...sources.map(([box]) => box))
         throw failure ? failure.error : error
       } finally {
         active = false
         computing.delete(derived)
       }
-      if (matchesLatest(entry)) {
-        derived._latest = entry
-      }
       return entry
     },
+    _isCurrent: isCurrent,
+    _keepIfLatest: keepIfLatest,
   } as DerivedImpl
   deriveds.add(derived)
   return derived as unknown as Derived<T>
@@ -360,7 +379,11 @@ export function subscribe<T>(
   let subscription = derivedSubscriptions.get(derived)
   if (!subscription) {
     const entry = readLatestEntry(derived)
-    subscription = { entry, value: entry.result, listeners: new Set() }
+    subscription = {
+      boxes: new Set(entry.sources.map(([box]) => box)),
+      value: entry.result,
+      listeners: new Set(),
+    }
     derivedSubscriptions.set(derived, subscription)
   }
   const current = subscription
