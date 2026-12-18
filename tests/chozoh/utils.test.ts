@@ -139,6 +139,97 @@ describe('withStorage lifetime', () => {
   })
 })
 
+describe('withStorage edge cases', () => {
+  it('throws from the action after the box changes when saving fails', () => {
+    const { storage } = createMemoryStorage<number>()
+    storage.setItem.mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    const count = box(0)
+    withStorage(count, 'count', { storage })
+    expect(() => write(count, 1)).toThrow('quota exceeded')
+    expect(read(count)).toBe(1)
+  })
+
+  it('keeps two boxes with the same key apart within a tab', () => {
+    const { storage } = createMemoryStorage<number>()
+    const first = withStorage(box(0), 'count', { storage })
+    const second = withStorage(box(0), 'count', { storage })
+    write(first, 1)
+    expect(read(second)).toBe(0)
+  })
+
+  it('saves one box under every key it is stored with', () => {
+    const { storage, data } = createMemoryStorage<number>({ a: 1, b: 2 })
+    const count = box(0)
+    withStorage(count, 'a', { storage })
+    withStorage(count, 'b', { storage })
+    // The last key loaded wins.
+    expect(read(count)).toBe(2)
+    write(count, 3)
+    expect(Object.fromEntries(data)).toEqual({ a: 3, b: 3 })
+  })
+
+  it('ignores the options of a second call for the same key', () => {
+    const first = createMemoryStorage<number>()
+    const second = createMemoryStorage<number>()
+    const count = box(0)
+    withStorage(count, 'count', { storage: first.storage })
+    withStorage(count, 'count', { storage: second.storage })
+    write(count, 1)
+    expect(first.storage.setItem).toHaveBeenCalledTimes(1)
+    expect(second.storage.setItem).not.toHaveBeenCalled()
+  })
+
+  it('keeps the value when the key is removed elsewhere', () => {
+    const { storage, data, changeFromOutside } = createMemoryStorage<number>({
+      count: 1,
+    })
+    const count = withStorage(box(0), 'count', { storage })
+    data.delete('count')
+    changeFromOutside('count', undefined as unknown as number)
+    expect(read(count)).toBe(1)
+  })
+
+  it('treats a stored undefined as missing in JSON storage', () => {
+    const text = new Map<string, string>()
+    const storage = createJSONStorage(() => ({
+      getItem: (key) => text.get(key) ?? null,
+      // Web Storage turns any value into a string.
+      setItem: (key, value) => text.set(key, String(value)),
+    }))
+    const value = withStorage(box<unknown>(1), 'value', { storage })
+    write(value, undefined)
+    expect(text.get('value')).toBe('undefined')
+    const again = withStorage(box<unknown>(7), 'value', { storage })
+    expect(read(again)).toBe(7)
+  })
+
+  it('does not save back a value a storage reports while saving', () => {
+    // A storage that notifies its own writes at once, with a parsed copy.
+    const text = new Map<string, string>()
+    const callbacks = new Set<() => void>()
+    const storage: Storage<{ n: number }> = {
+      getItem: (key) => {
+        const stored = text.get(key)
+        return stored === undefined ? undefined : JSON.parse(stored)
+      },
+      setItem: vi.fn((key: string, value: { n: number }) => {
+        text.set(key, JSON.stringify(value))
+        callbacks.forEach((callback) => callback())
+      }),
+      subscribe: (_key, callback) => {
+        callbacks.add(callback)
+        return () => callbacks.delete(callback)
+      },
+    }
+    const item = withStorage(box({ n: 0 }), 'item', { storage })
+    write(item, { n: 1 })
+    expect(storage.setItem).toHaveBeenCalledTimes(1)
+    expect(read(item)).toEqual({ n: 1 })
+  })
+})
+
 describe('createJSONStorage', () => {
   it('reads and writes JSON in localStorage', () => {
     localStorage.setItem('json', JSON.stringify({ n: 1 }))

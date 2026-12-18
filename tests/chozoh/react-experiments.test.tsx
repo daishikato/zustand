@@ -12,7 +12,7 @@ import React, {
 import { useFormStatus } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { action, box, derive, useDerived } from 'zustand/chozoh'
+import { action, box, derive, subscribe, useDerived } from 'zustand/chozoh'
 import type { Box } from 'zustand/chozoh'
 
 // Experiments that check the design's claims against React's experimental
@@ -689,5 +689,80 @@ describe.skipIf(!hasStore)('experiments: React suspending through get', () => {
     expect(requests).toEqual([2])
     expect(computes).toBe(1)
     expect(view).toHaveTextContent('user 2')
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
+  // A component reads every box its cache checks read, so a check must not
+  // read a box the computation would not read.
+  it('stops reading a box once the branch that read it is not taken', async () => {
+    const selected = box('a')
+    const a = box(1)
+    const b = box(2)
+    const value = derive((get) => (get(selected) === 'a' ? get(a) : get(b)))
+    let viewCalls = 0
+    const View = () => {
+      viewCalls++
+      return <p>{useDerived(value)}</p>
+    }
+    const view = await mount(<View />)
+    await act(async () => setter(selected)('b'))
+    expect(view).toHaveTextContent('2')
+    const callsBefore = viewCalls
+    await act(async () => setter(a)(10))
+    expect(viewCalls).toBe(callsBefore)
+  })
+
+  it('stops reading a box once a nested value no longer leads to it', async () => {
+    const selected = box('a')
+    const a = box(1)
+    const b = box(2)
+    const branch = derive((get) => get(selected))
+    const value = derive((get) => (get(branch) === 'a' ? get(a) : get(b)))
+    let viewCalls = 0
+    const View = () => {
+      viewCalls++
+      return <p>{useDerived(value)}</p>
+    }
+    const view = await mount(<View />)
+    await act(async () => setter(selected)('b'))
+    expect(view).toHaveTextContent('2')
+    const callsBefore = viewCalls
+    await act(async () => setter(a)(10))
+    expect(viewCalls).toBe(callsBefore)
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: results from outside render', () => {
+  it('reuses a fetch started outside render once the value has committed', async () => {
+    const { requests, fetchUser, respond } = createFetcher()
+    const userId = box(1)
+    const user = derive(async (get) => fetchUser(get(userId)))
+    const User = () => <p>{use(useDerived(user))}</p>
+    // A subscription computes the value, and starts its fetch, at once.
+    const unsubscribe = subscribe(user, () => {})
+    expect(requests).toEqual([1])
+    const view = await mount(
+      <Suspense fallback={<p>loading</p>}>
+        <User />
+      </Suspense>,
+    )
+    // Before the first commit, a render does not read the latest result, as
+    // on the server, so it fetches again.
+    expect(requests).toEqual([1, 1])
+    await respond(1)
+    expect(view).toHaveTextContent('user 1')
+
+    // After it, a fetch an action starts is the one the render uses.
+    await act(async () =>
+      action((get, set) => {
+        set(userId, 2)
+        get(user)
+      })(),
+    )
+    await respond(2)
+    expect(view).toHaveTextContent('user 2')
+    expect(requests).toEqual([1, 1, 2])
+    unsubscribe()
   })
 })

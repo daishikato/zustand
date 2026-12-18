@@ -80,7 +80,15 @@ function useEntry(derived: DerivedImpl): Entry {
     return reads.get(source)
   }
   const inFlight = resultsInFlight(derived)
-  for (const candidate of [derived._committed, derived._latest, ...inFlight]) {
+  // Effects never run on the server, so a server render never commits. Until
+  // a value has committed, renders neither read nor keep its latest result,
+  // which may come from outside render. Module-level values then never share
+  // a result across server requests.
+  const committed = derived._committed
+  const candidates = committed
+    ? [committed, derived._latest, ...inFlight]
+    : inFlight
+  for (const candidate of candidates) {
     if (candidate && derived._isCurrent(candidate, useRead, useEntry)) {
       return candidate
     }
@@ -89,10 +97,7 @@ function useEntry(derived: DerivedImpl): Entry {
   if (inFlight.push(entry) > IN_FLIGHT_LIMIT) {
     inFlight.shift()
   }
-  // Effects never run on the server, so a server render never commits. Only
-  // a value that has committed keeps a render's result, which keeps
-  // module-level values from sharing results across server requests.
-  if (derived._committed) {
+  if (committed) {
     derived._keepIfLatest(entry)
   }
   return entry

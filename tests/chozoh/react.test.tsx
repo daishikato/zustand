@@ -229,6 +229,17 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     expect(renderToString(<Label />)).toBe('<p>1:2</p>')
   })
 
+  it('never shares a result read outside render between server requests', () => {
+    const count = box(1)
+    let runs = 0
+    const label = derive((get) => `${get(count)}:${++runs}`)
+    // Module-level code, such as a subscription, reads it outside render.
+    expect(action((get) => get(label))()).toBe('1:1')
+    const Label = () => <p>{useDerived(label)}</p>
+    expect(renderToString(<Label />)).toBe('<p>1:2</p>')
+    expect(renderToString(<Label />)).toBe('<p>1:3</p>')
+  })
+
   it('hydrates a derived value from initial values, then shows the latest', async () => {
     const count = box(1)
     const doubled = derive((get) => get(count) * 2)

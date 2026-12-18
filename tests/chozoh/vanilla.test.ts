@@ -378,6 +378,39 @@ describe('derive', () => {
     expect(seen).toEqual([5])
   })
 
+  it('keeps notifications and the result apart in a batch that ends where it began', () => {
+    const count = box(0)
+    const data = derive((get) => ({ count: get(count) }))
+    const read = action((get) => get(data))
+    const seen: unknown[] = []
+    subscribe(data, (value) => seen.push(value))
+    const before = read()
+    action((get, set) => {
+      set(count, 1)
+      get(data)
+      set(count, 0)
+    })()
+    // No notification, because no source changed in the end.
+    expect(seen).toEqual([])
+    // The read in between replaced the latest result, so the identity is
+    // new, though the value is equal.
+    const after = read()
+    expect(after).toEqual(before)
+    expect(after).not.toBe(before)
+  })
+
+  it('cannot stop an async function from calling an action after await', async () => {
+    const count = box(0)
+    const increment = action((get, set) => set(count, get(count) + 1))
+    const sneaky = derive(async (get) => {
+      get(count)
+      await Promise.resolve()
+      increment()
+    })
+    await action((get) => get(sneaky))()
+    expect(action((get) => get(count))()).toBe(1)
+  })
+
   it('throws on a cycle', () => {
     const self: { value?: ReturnType<typeof derive<number>> } = {}
     self.value = derive((get): number => get(self.value!) + 1)
