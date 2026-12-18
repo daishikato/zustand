@@ -411,6 +411,19 @@ describe('derive', () => {
     expect(action((get) => get(count))()).toBe(1)
   })
 
+  it('computes each value in a diamond once per change, without glitches', () => {
+    const x = box(1)
+    const runs = { left: 0, right: 0, both: 0 }
+    const left = derive((get) => (runs.left++, get(x) + 1))
+    const right = derive((get) => (runs.right++, get(x) * 10))
+    const both = derive((get) => (runs.both++, `${get(left)},${get(right)}`))
+    const seen: string[] = []
+    subscribe(both, (value) => seen.push(value))
+    action((_get, set) => set(x, 2))()
+    expect(seen).toEqual(['3,20'])
+    expect(runs).toEqual({ left: 2, right: 2, both: 2 })
+  })
+
   it('throws on a cycle', () => {
     const self: { value?: ReturnType<typeof derive<number>> } = {}
     self.value = derive((get): number => get(self.value!) + 1)

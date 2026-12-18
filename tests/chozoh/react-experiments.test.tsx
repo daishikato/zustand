@@ -766,3 +766,23 @@ describe.skipIf(!hasStore)('experiments: results from outside render', () => {
     unsubscribe()
   })
 })
+
+describe.skipIf(!hasStore)('experiments: diamonds', () => {
+  it('computes each value in a diamond once per version in render', async () => {
+    const x = box(1)
+    const runs = { left: 0, right: 0, both: 0 }
+    const left = derive((get) => (runs.left++, get(x) + 1))
+    const right = derive((get) => (runs.right++, get(x) * 10))
+    const both = derive((get) => (runs.both++, `${get(left)},${get(right)}`))
+    const Both = () => <p>{useDerived(both)}</p>
+    const view = await mount(
+      <>
+        <Both />
+        <Both />
+      </>,
+    )
+    await act(async () => setter(x)(2))
+    expect(view).toHaveTextContent('3,203,20')
+    expect(runs).toEqual({ left: 2, right: 2, both: 2 })
+  })
+})
