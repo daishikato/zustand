@@ -1,0 +1,693 @@
+import React, {
+  StrictMode,
+  Suspense,
+  act,
+  startTransition,
+  use,
+  useActionState,
+  useLayoutEffect,
+  useState,
+  useTransition,
+} from 'react'
+import { useFormStatus } from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { action, box, derive, useDerived } from 'zustand/chozoh'
+import type { Box } from 'zustand/chozoh'
+
+// Experiments that check the design's claims against React's experimental
+// store (react/react#38728). Without it, they are skipped.
+const hasStore = 'unstable_createStore' in React
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const roots: (() => void)[] = []
+afterEach(() => {
+  roots.splice(0).forEach((unmount) => act(unmount))
+})
+
+const createContainer = () => {
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  roots.push(() => root.unmount())
+  return { container, show: (element: React.ReactNode) => root.render(element) }
+}
+
+const mount = async (element: React.ReactNode) => {
+  const { container, show } = createContainer()
+  await act(async () => show(element))
+  return container
+}
+
+const setter = <T,>(b: Box<T>) => action((_get, set, value: T) => set(b, value))
+
+// A fetch stand-in whose requests are resolved by the test.
+const createFetcher = () => {
+  const requests: number[] = []
+  const resolvers = new Map<number, ((name: string) => void)[]>()
+  const fetchUser = (id: number) => {
+    requests.push(id)
+    return new Promise<string>((resolve) => {
+      resolvers.set(id, [...(resolvers.get(id) || []), resolve])
+    })
+  }
+  // Resolves every pending request for the id.
+  const respond = (id: number) =>
+    act(async () => resolvers.get(id)?.forEach((r) => r(`user ${id}`)))
+  return { requests, fetchUser, respond }
+}
+
+// A promise the test resolves, to hold a render in Suspense.
+const createGate = () => {
+  let open = () => {}
+  const promise = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { promise, open: () => act(async () => open()) }
+}
+
+// Renders `a,b`, suspends while `a` is 1 and the gate is closed, and records
+// every committed frame.
+const createPair = () => {
+  const a = box(0)
+  const b = box(0)
+  const gate = createGate()
+  const frames: string[] = []
+  const Pair = () => {
+    const av = use(a)
+    const bv = use(b)
+    if (av === 1) {
+      use(gate.promise)
+    }
+    useLayoutEffect(() => {
+      frames.push(`${av},${bv}`)
+    })
+    return (
+      <p>
+        {av},{bv}
+      </p>
+    )
+  }
+  const app = (
+    <Suspense fallback={<p>loading</p>}>
+      <Pair />
+    </Suspense>
+  )
+  return { a, b, gate, frames, app }
+}
+
+describe.skipIf(!hasStore)('experiments: equal writes and events', () => {
+  it('an equal write keeps an action tied to a pending write of the box', async () => {
+    const { a, b, gate, frames, app } = createPair()
+    await mount(app)
+    await act(async () => setter(a)(1))
+    expect(frames).toEqual(['0,0'])
+
+    // a is already 1, so set(a, 1) only ties this action to the pending write.
+    await act(async () =>
+      action((_get, set) => {
+        set(a, 1)
+        set(b, 1)
+      })(),
+    )
+    expect(frames).toEqual(['0,0'])
+
+    await gate.open()
+    expect(frames).toEqual(['0,0', '1,1'])
+  })
+
+  it('without the equal write, the other box commits alone', async () => {
+    const { a, b, gate, frames, app } = createPair()
+    await mount(app)
+    await act(async () => setter(a)(1))
+    await act(async () => setter(b)(1))
+    expect(frames).toEqual(['0,0', '0,1'])
+
+    await gate.open()
+    expect(frames).toEqual(['0,0', '0,1', '1,1'])
+  })
+
+  it('two actions in one event render together', async () => {
+    const { a, b, gate, frames, app } = createPair()
+    await mount(app)
+    await act(async () => {
+      setter(a)(1)
+      setter(b)(1)
+    })
+    expect(frames).toEqual(['0,0'])
+
+    await gate.open()
+    expect(frames).toEqual(['0,0', '1,1'])
+  })
+
+  it('two actions on either side of an await are separate events', async () => {
+    const { a, b, gate, frames, app } = createPair()
+    await mount(app)
+    await act(async () => {
+      setter(a)(1)
+      await Promise.resolve()
+      setter(b)(1)
+    })
+    expect(frames).toEqual(['0,0', '0,1'])
+
+    await gate.open()
+    expect(frames).toEqual(['0,0', '0,1', '1,1'])
+  })
+})
+
+describe.skipIf(!hasStore)(
+  'experiments: StrictMode, abandoned renders, retries',
+  () => {
+    it('computes once and shares one result under StrictMode', async () => {
+      const count = box(1)
+      const compute = vi.fn((get) => ({ value: get(count) * 2 }))
+      const doubled = derive<{ value: number }>(compute)
+      const results = new Set<{ value: number }>()
+      const Doubled = () => {
+        const result = useDerived(doubled)
+        results.add(result)
+        return <p>{result.value}</p>
+      }
+      const view = await mount(
+        <StrictMode>
+          <Doubled />
+          <Doubled />
+        </StrictMode>,
+      )
+      expect(view).toHaveTextContent('22')
+      expect(compute).toHaveBeenCalledTimes(1)
+      expect(results.size).toBe(1)
+
+      await act(async () => setter(count)(2))
+      expect(view).toHaveTextContent('44')
+      expect(compute).toHaveBeenCalledTimes(2)
+      expect(results.size).toBe(2)
+    })
+
+    it('fetches once on a suspended mount under StrictMode', async () => {
+      const { requests, fetchUser, respond } = createFetcher()
+      const userId = box(1)
+      const user = derive(async (get) => fetchUser(get(userId)))
+      const User = () => <p>{use(useDerived(user))}</p>
+      const view = await mount(
+        <StrictMode>
+          <Suspense fallback={<p>loading</p>}>
+            <User />
+          </Suspense>
+        </StrictMode>,
+      )
+      expect(view).toHaveTextContent('loading')
+      await respond(1)
+      expect(view).toHaveTextContent('user 1')
+      expect(requests).toEqual([1])
+    })
+
+    it('drops a superseded render and shows the last write', async () => {
+      const { requests, fetchUser, respond } = createFetcher()
+      const userId = box(1)
+      const user = derive(async (get) => fetchUser(get(userId)))
+      const User = () => <p>{use(useDerived(user))}</p>
+      const view = await mount(
+        <Suspense fallback={<p>loading</p>}>
+          <User />
+        </Suspense>,
+      )
+      await respond(1)
+      await act(async () => setter(userId)(2))
+      await act(async () => setter(userId)(3))
+      expect(requests).toEqual([1, 2, 3])
+      expect(view).toHaveTextContent('user 1')
+
+      await respond(2)
+      expect(view).toHaveTextContent('user 1')
+      await respond(3)
+      expect(view).toHaveTextContent('user 3')
+      expect(requests).toEqual([1, 2, 3])
+    })
+
+    it('keeps a suspended mount’s promise across an unrelated urgent render', async () => {
+      const { requests, fetchUser, respond } = createFetcher()
+      const userId = box(1)
+      const user = derive(async (get) => fetchUser(get(userId)))
+      let bump = () => {}
+      const User = () => <p>{use(useDerived(user))}</p>
+      const App = () => {
+        const [tick, setTick] = useState(0)
+        bump = () => setTick((n) => n + 1)
+        return (
+          <>
+            <p>tick {tick}</p>
+            <Suspense fallback={<p>loading</p>}>
+              <User />
+            </Suspense>
+          </>
+        )
+      }
+      const view = await mount(<App />)
+      await act(async () => bump())
+      expect(view).toHaveTextContent('tick 1loading')
+      await respond(1)
+      expect(view).toHaveTextContent('tick 1user 1')
+      expect(requests).toEqual([1])
+    })
+
+    it('retries a suspended mount at the new value after a write', async () => {
+      const { requests, fetchUser, respond } = createFetcher()
+      const userId = box(1)
+      const user = derive(async (get) => fetchUser(get(userId)))
+      const User = () => <p>{use(useDerived(user))}</p>
+      const view = await mount(
+        <Suspense fallback={<p>loading</p>}>
+          <User />
+        </Suspense>,
+      )
+      await act(async () => setter(userId)(2))
+      expect(requests).toEqual([1, 2])
+      await respond(1)
+      expect(view).toHaveTextContent('loading')
+      await respond(2)
+      expect(view).toHaveTextContent('user 2')
+      expect(requests).toEqual([1, 2])
+    })
+  },
+)
+
+// An async value over `count` boxes, each written to 1 in its own event while
+// the value is suspended. Responses arrive newest first.
+const writeBoxesWhileSuspended = async (count: number) => {
+  const requests: string[] = []
+  const resolvers = new Map<string, () => void>()
+  const fetchKey = (key: string) => {
+    requests.push(key)
+    return new Promise<string>((resolve) =>
+      resolvers.set(key, () => resolve(key)),
+    )
+  }
+  const boxes = Array.from({ length: count }, () => box(0))
+  const combo = derive(async (get) =>
+    fetchKey(boxes.map((b) => get(b)).join('')),
+  )
+  const Combo = () => <p>{use(useDerived(combo))}</p>
+  const view = await mount(
+    <Suspense fallback={<p>loading</p>}>
+      <Combo />
+    </Suspense>,
+  )
+  await act(async () => resolvers.get('0'.repeat(count))?.())
+  for (const b of boxes) {
+    await act(async () => setter(b)(1))
+  }
+  // Respond to whatever is pending until nothing new is requested.
+  for (let round = 0; round < 20 && resolvers.size; round++) {
+    const pending = [...resolvers.values()].reverse()
+    resolvers.clear()
+    for (const respond of pending) {
+      await act(async () => respond())
+    }
+  }
+  return { requests, view }
+}
+
+describe.skipIf(!hasStore)('experiments: versions in flight', () => {
+  it('fetches each version once with 4 boxes in flight', async () => {
+    const { requests, view } = await writeBoxesWhileSuspended(4)
+    expect(view).toHaveTextContent('1111')
+    // Each lane renders its own version, then the lanes render together.
+    expect(requests).toEqual(['0000', '1000', '0100', '0010', '0001', '1111'])
+  })
+
+  it('fetches some versions again with 6 boxes in flight', async () => {
+    const { requests, view } = await writeBoxesWhileSuspended(6)
+    expect(view).toHaveTextContent('111111')
+    // Each new write retries every suspended lane, and the list keeps only
+    // 2 results, so older versions are fetched again. 8 is the minimum.
+    expect(requests.length).toBeGreaterThan(8)
+    expect(requests.at(-1)).toBe('111111')
+  })
+
+  it('never needs the list for rapid writes to one box', async () => {
+    const { requests, fetchUser, respond } = createFetcher()
+    const userId = box(1)
+    const user = derive(async (get) => fetchUser(get(userId)))
+    const User = () => <p>{use(useDerived(user))}</p>
+    const view = await mount(
+      <Suspense fallback={<p>loading</p>}>
+        <User />
+      </Suspense>,
+    )
+    await respond(1)
+    for (let id = 2; id <= 7; id++) {
+      await act(async () => setter(userId)(id))
+    }
+    // Writes to one box are entangled, so every render is at the newest id.
+    expect(requests).toEqual([1, 2, 3, 4, 5, 6, 7])
+    await respond(7)
+    expect(view).toHaveTextContent('user 7')
+    expect(requests).toEqual([1, 2, 3, 4, 5, 6, 7])
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: several roots', () => {
+  const setup = () => {
+    const fetcher = createFetcher()
+    const userId = box(1)
+    const user = derive(async (get) => fetcher.fetchUser(get(userId)))
+    const User = () => <p>{use(useDerived(user))}</p>
+    const Root = ({ name }: { name: string }) => (
+      <Suspense fallback={<p>{name} loading</p>}>
+        <User />
+      </Suspense>
+    )
+    return { ...fetcher, userId, user, User, Root }
+  }
+
+  it('shares one fetch when roots mount in one event', async () => {
+    const { requests, respond, Root } = setup()
+    const a = createContainer()
+    const b = createContainer()
+    await act(async () => {
+      a.show(<Root name="A" />)
+      b.show(<Root name="B" />)
+    })
+    await respond(1)
+    expect(requests).toEqual([1])
+    expect(a.container).toHaveTextContent('user 1')
+    expect(b.container).toHaveTextContent('user 1')
+  })
+
+  it('fetches again when a root mounts before any result commits', async () => {
+    const { requests, respond, Root } = setup()
+    const viewA = await mount(<Root name="A" />)
+    const viewB = await mount(<Root name="B" />)
+    // A's request is still pending, but nothing has committed yet, and the
+    // two mounts are separate renders.
+    expect(requests).toEqual([1, 1])
+    await respond(1)
+    expect(viewA).toHaveTextContent('user 1')
+    expect(viewB).toHaveTextContent('user 1')
+    // Once a result commits, a third root reads it.
+    const viewC = await mount(<Root name="C" />)
+    expect(viewC).toHaveTextContent('user 1')
+    expect(requests).toEqual([1, 1])
+  })
+
+  it('refetches and falls back when a lagging root renders urgently', async () => {
+    const { requests, respond, userId, User, Root } = setup()
+    const gate = createGate()
+    // Only in root B: holds B's transition while userId is 2.
+    const Lag = () => {
+      if (use(userId) === 2) {
+        use(gate.promise)
+      }
+      return null
+    }
+    let bumpB = () => {}
+    const RootB = () => {
+      const [tick, setTick] = useState(0)
+      bumpB = () => setTick((n) => n + 1)
+      return (
+        <Suspense fallback={<p>B loading</p>}>
+          <p>B{tick}</p>
+          <User />
+          <Lag />
+        </Suspense>
+      )
+    }
+    const a = createContainer()
+    const b = createContainer()
+    await act(async () => {
+      a.show(<Root name="A" />)
+      b.show(<RootB />)
+    })
+    await respond(1)
+    expect(b.container).toHaveTextContent('B0user 1')
+
+    // A commits user 2; B's transition waits on the gate.
+    await act(async () => setter(userId)(2))
+    await respond(2)
+    expect(a.container).toHaveTextContent('user 2')
+    expect(b.container).toHaveTextContent('B0user 1')
+    expect(requests).toEqual([1, 2])
+
+    // An urgent render in B reads userId 1, but the committed slot holds A's
+    // result, so user 1 is fetched again and B shows its fallback.
+    await act(async () => bumpB())
+    expect(requests).toEqual([1, 2, 1])
+    expect(b.container).toHaveTextContent('B loading')
+
+    await gate.open()
+    expect(b.container).toHaveTextContent('B1user 2')
+  })
+})
+
+// Renders `a,b` with a pending flag, and records every committed frame.
+const createPending = () => {
+  const a = box(0)
+  const b = box(0)
+  const frames: string[] = []
+  let start: (fn: () => unknown) => void = () => {}
+  const Frame = ({ pending }: { pending: boolean }) => {
+    const av = use(a)
+    const bv = use(b)
+    useLayoutEffect(() => {
+      frames.push(`${pending ? 'pending' : 'idle'} ${av},${bv}`)
+    })
+    return (
+      <p>
+        {av},{bv}
+      </p>
+    )
+  }
+  const InTransition = () => {
+    const [isPending, startTransition] = useTransition()
+    start = (fn) => startTransition(fn as () => void)
+    return <Frame pending={isPending} />
+  }
+  const InForm = () => <Frame pending={useFormStatus().pending} />
+  return {
+    a,
+    b,
+    frames,
+    InTransition,
+    InForm,
+    start: (fn: () => unknown) => start(fn),
+  }
+}
+
+const submit = (view: HTMLElement) =>
+  act(async () => view.querySelector('form')?.requestSubmit())
+
+describe.skipIf(!hasStore)('experiments: form and async actions', () => {
+  it('runs as a form action that receives FormData', async () => {
+    const quantity = box(0)
+    const setFromForm = action((_get, set, data: FormData) => {
+      set(quantity, Number(data.get('n')))
+    })
+    const Form = () => (
+      <form action={setFromForm}>
+        <input name="n" defaultValue="5" />
+        <p>{use(quantity)}</p>
+      </form>
+    )
+    const view = await mount(<Form />)
+    await submit(view)
+    expect(view).toHaveTextContent('5')
+  })
+
+  it('commits an async form action, writes after await included, at once', async () => {
+    const { a, b, frames, InForm } = createPending()
+    const gate = createGate()
+    const save = action(async (_get, set) => {
+      set(a, 1)
+      await gate.promise
+      set(b, 1)
+    })
+    const view = await mount(
+      <form action={save}>
+        <InForm />
+      </form>,
+    )
+    await submit(view)
+    expect(frames).toEqual(['idle 0,0', 'pending 0,0'])
+    await gate.open()
+    expect(frames).toEqual(['idle 0,0', 'pending 0,0', 'idle 1,1'])
+  })
+
+  it('commits an async action returned to startTransition at once', async () => {
+    const { a, b, frames, InTransition, start } = createPending()
+    const gate = createGate()
+    const save = action(async (_get, set) => {
+      set(a, 1)
+      await gate.promise
+      set(b, 1)
+    })
+    await mount(<InTransition />)
+    await act(async () => start(() => save()))
+    await gate.open()
+    expect(frames).toEqual(['idle 0,0', 'pending 0,0', 'idle 1,1'])
+  })
+
+  it('shows the state between awaits when nothing holds the promise', async () => {
+    const { a, b, frames, InTransition, start } = createPending()
+    const gate = createGate()
+    const save = action(async (_get, set) => {
+      set(a, 1)
+      await gate.promise
+      set(b, 1)
+    })
+    await mount(<InTransition />)
+    await act(async () => {
+      save()
+    })
+    await gate.open()
+    expect(frames).toEqual(['idle 0,0', 'idle 1,0', 'idle 1,1'])
+
+    // The same when startTransition's callback drops the promise.
+    frames.length = 0
+    const gate2 = createGate()
+    const save2 = action(async (_get, set) => {
+      set(a, 2)
+      await gate2.promise
+      set(b, 2)
+    })
+    await act(async () =>
+      start(() => {
+        save2()
+      }),
+    )
+    await gate2.open()
+    expect(frames).toEqual(['pending 1,1', 'idle 2,1', 'idle 2,2'])
+  })
+
+  it('holds every box write until a pending async action finishes', async () => {
+    const { a, b, frames, InTransition, start } = createPending()
+    const gate = createGate()
+    const save = action(async (_get, set) => {
+      set(a, 1)
+      await gate.promise
+      set(a, 2)
+    })
+    await mount(<InTransition />)
+    await act(async () => start(() => save()))
+    // An unrelated write from outside the action waits for it.
+    await act(async () => setter(b)(5))
+    expect(frames).toEqual(['idle 0,0', 'pending 0,0'])
+    await gate.open()
+    expect(frames).toEqual(['idle 0,0', 'pending 0,0', 'idle 2,5'])
+  })
+
+  it('works with useActionState, with the box and the state in step', async () => {
+    const total = box(0)
+    const gate = createGate()
+    const add = action(async (get, set, previous: number, data: FormData) => {
+      set(total, get(total) + 1)
+      await gate.promise
+      set(total, get(total) + Number(data.get('n')))
+      return previous + 1
+    })
+    const frames: string[] = []
+    const Form = () => {
+      const [count, dispatch, pending] = useActionState(add, 0)
+      const value = use(total)
+      useLayoutEffect(() => {
+        frames.push(`${pending ? 'pending' : 'idle'} ${count} ${value}`)
+      })
+      return (
+        <form action={dispatch}>
+          <input name="n" defaultValue="10" />
+        </form>
+      )
+    }
+    const view = await mount(<Form />)
+    await submit(view)
+    await gate.open()
+    expect(frames).toEqual(['idle 0 0', 'pending 0 0', 'idle 1 11'])
+  })
+
+  it('loses an update when overlapping actions read before an await', async () => {
+    const { a, InTransition, start } = createPending()
+    const gates = [createGate(), createGate()]
+    let call = 0
+    const readBefore = action(async (get, set) => {
+      const n = get(a)
+      await gates[call++]?.promise
+      set(a, n + 1)
+    })
+    const view = await mount(<InTransition />)
+    await act(async () => {
+      start(() => readBefore())
+      start(() => readBefore())
+    })
+    await gates[0]?.open()
+    await gates[1]?.open()
+    expect(view).toHaveTextContent('1,0')
+
+    call = 0
+    const later = [createGate(), createGate()]
+    const readAfter = action(async (get, set) => {
+      await later[call++]?.promise
+      set(a, get(a) + 1)
+    })
+    await act(async () => {
+      start(() => readAfter())
+      start(() => readAfter())
+    })
+    await later[1]?.open()
+    await later[0]?.open()
+    expect(view).toHaveTextContent('3,0')
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: React suspending through get', () => {
+  // React's store can throw from use(box) for a pending async action, or to
+  // wait for entangled work. This checks the path a test can reach.
+  it('waits for a pending async action at the root, so a new reader computes once after it', async () => {
+    const { requests, fetchUser, respond } = createFetcher()
+    const userId = box(1)
+    const trigger = box(0)
+    let computes = 0
+    const user = derive(async (get) => {
+      computes++
+      return fetchUser(get(userId))
+    })
+    const User = () => <p>{use(useDerived(user))}</p>
+    // Reads trigger until showUser is set, so the write to trigger is what
+    // mounts User, with no state update in the action's lane.
+    let showUser = false
+    let gatekeeperRenders = 0
+    const Gatekeeper = () => {
+      gatekeeperRenders++
+      if (!showUser) {
+        use(trigger)
+        return <p>idle</p>
+      }
+      return <User />
+    }
+    const view = await mount(
+      <Suspense fallback={<p>loading</p>}>
+        <Gatekeeper />
+      </Suspense>,
+    )
+    const gate = createGate()
+    showUser = true
+    const save = action(async (_get, set) => {
+      set(trigger, 1)
+      set(userId, 2)
+      await gate.promise
+    })
+    await act(async () => startTransition(() => save()))
+    // React suspends at the root before rendering any reader.
+    expect(gatekeeperRenders).toBe(1)
+    expect(computes).toBe(0)
+    expect(view).toHaveTextContent('idle')
+
+    await gate.open()
+    await respond(2)
+    expect(requests).toEqual([2])
+    expect(computes).toBe(1)
+    expect(view).toHaveTextContent('user 2')
+  })
+})
