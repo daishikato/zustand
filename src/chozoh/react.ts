@@ -16,8 +16,11 @@ type ReactStore = { set: (value: unknown) => void }
 // The fields of a derived value that vanilla.ts keeps for bindings.
 type Entry = {
   readonly owner: DerivedImpl
-  readonly sources: readonly (readonly [Box<unknown>, unknown])[]
-  readonly nested: readonly Entry[]
+  readonly reads: readonly (readonly [
+    source: object,
+    value: unknown,
+    isDerived: boolean,
+  ])[]
   readonly result: unknown
 }
 type ReadBox = (box: Box<unknown>) => unknown
@@ -60,43 +63,79 @@ export const box: <T>(initial: T) => Box<T> = unstable_bindBoxApi(
   },
 )
 
-// Results computed by renders that have not committed. React keeps the list
-// while pending work can reach it, and may share one list among pending
-// lanes and suspended boundaries, so it keeps only the newest few.
-const resultsInFlight: (derived: object) => Entry[] = React.cache(
-  (_derived: object): Entry[] => [],
+// Results computed by renders that have not committed, one per version:
+// keyed by the derived value and its reads in order, each a source and the
+// value or entry it gave. React keeps a key while pending work can reach it,
+// and frees it with that work. The step at a key records the source read
+// next, or the entry once every read is in the key.
+type Step = {
+  next?: readonly [source: object, isDerived: boolean]
+  entry?: Entry
+}
+const getStep: (...key: unknown[]) => Step = React.cache(
+  (..._key: unknown[]): Step => ({}),
 )
-const IN_FLIGHT_LIMIT = 2
+
+// Follows the reads earlier computations made, in order, reading each source
+// at this render's version, as the slot check does.
+const findInFlight = (
+  derived: DerivedImpl,
+  readBox: ReadBox,
+  readDerived: ReadDerived,
+): Entry | undefined => {
+  const key: unknown[] = [derived]
+  let step = getStep(...key)
+  while (!step.entry && step.next) {
+    const [source, isDerived] = step.next
+    key.push(
+      source,
+      isDerived
+        ? readDerived(source as DerivedImpl)
+        : readBox(source as Box<unknown>),
+    )
+    step = getStep(...key)
+  }
+  return step.entry
+}
+
+const keepInFlight = (entry: Entry): void => {
+  const key: unknown[] = [entry.owner]
+  for (const [source, value, isDerived] of entry.reads) {
+    getStep(...key).next = [source, isDerived]
+    key.push(source, value)
+  }
+  getStep(...key).entry = entry
+}
 
 // Finds a result that holds for this render's version, or computes one.
 // Every `use` call here runs while `useDerived` runs.
 function useEntry(derived: DerivedImpl): Entry {
   // Each box is read with `use` once per call.
-  const reads = new Map<Box<unknown>, unknown>()
+  const values = new Map<Box<unknown>, unknown>()
   const useRead = (source: Box<unknown>): unknown => {
-    if (!reads.has(source)) {
-      reads.set(source, React.use(source))
+    if (!values.has(source)) {
+      values.set(source, React.use(source))
     }
-    return reads.get(source)
+    return values.get(source)
   }
-  const inFlight = resultsInFlight(derived)
   // Effects never run on the server, so a server render never commits. Until
   // a value has committed, renders neither read nor keep its latest result,
   // which may come from outside render. Module-level values then never share
   // a result across server requests.
   const committed = derived._committed
-  const candidates = committed
-    ? [committed, derived._latest, ...inFlight]
-    : inFlight
-  for (const candidate of candidates) {
-    if (candidate && derived._isCurrent(candidate, useRead, useEntry)) {
-      return candidate
+  if (committed) {
+    for (const candidate of [committed, derived._latest]) {
+      if (candidate && derived._isCurrent(candidate, useRead, useEntry)) {
+        return candidate
+      }
     }
   }
-  const entry = derived._compute(useRead, useEntry)
-  if (inFlight.push(entry) > IN_FLIGHT_LIMIT) {
-    inFlight.shift()
+  const found = findInFlight(derived, useRead, useEntry)
+  if (found) {
+    return found
   }
+  const entry = derived._compute(useRead, useEntry)
+  keepInFlight(entry)
   if (committed) {
     derived._keepIfLatest(entry)
   }
@@ -105,7 +144,11 @@ function useEntry(derived: DerivedImpl): Entry {
 
 const commit = (entry: Entry): void => {
   entry.owner._committed = entry
-  entry.nested.forEach(commit)
+  entry.reads.forEach(([, value, isDerived]) => {
+    if (isDerived) {
+      commit(value as Entry)
+    }
+  })
 }
 
 /**

@@ -319,13 +319,15 @@ describe.skipIf(!hasStore)('experiments: versions in flight', () => {
     expect(requests).toEqual(['0000', '1000', '0100', '0010', '0001', '1111'])
   })
 
-  it('fetches some versions again with 6 boxes in flight', async () => {
-    const { requests, view } = await writeBoxesWhileSuspended(6)
-    expect(view).toHaveTextContent('111111')
-    // Each new write retries every suspended lane, and the list keeps only
-    // 2 results, so older versions are fetched again. 8 is the minimum.
-    expect(requests.length).toBeGreaterThan(8)
-    expect(requests.at(-1)).toBe('111111')
+  it('fetches each version once with 12 boxes in flight', async () => {
+    const { requests, view } = await writeBoxesWhileSuspended(12)
+    expect(view).toHaveTextContent('1'.repeat(12))
+    // Each new write retries every suspended lane. Every version has its own
+    // cache key, so none is fetched again: the mount, one per lane, and the
+    // lanes together.
+    expect(requests).toHaveLength(14)
+    expect(new Set(requests).size).toBe(14)
+    expect(requests.at(-1)).toBe('1'.repeat(12))
   })
 
   it('never needs the list for rapid writes to one box', async () => {

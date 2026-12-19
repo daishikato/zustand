@@ -17,14 +17,17 @@ export type Setter = <T>(box: Box<T>, value: T) => void
 type AnyBox = Box<unknown>
 type Source = readonly [box: AnyBox, value: unknown]
 
-// A computed result and the box values it was computed from, including
-// those read through nested derived values.
+// A computed result and what it was computed from.
 type Entry = {
   readonly owner: DerivedImpl
+  // Every read in order: a box with its value, or a derived value with the
+  // entry it gave.
+  readonly reads: readonly Read[]
+  // Every box read, including through nested derived values, with its value.
   readonly sources: readonly Source[]
-  readonly nested: readonly Entry[]
   readonly result: unknown
 }
+type Read = readonly [source: object, value: unknown, isDerived: boolean]
 
 // What a derived value holds. Bindings read these fields; they are not part
 // of the public API.
@@ -35,8 +38,9 @@ type DerivedImpl = {
   // is the same result as _committed.
   _latest: Entry | undefined
   _compute(readBox: ReadBox, readDerived: ReadDerived): Entry
-  // Whether entry still holds for these reads: every box it read has the same
-  // value, and every nested derived value gives the same result.
+  // Whether entry still holds for these reads: following its reads in order,
+  // every box has the same value, and every derived value gives the same
+  // entry.
   _isCurrent(entry: Entry, readBox: ReadBox, readDerived: ReadDerived): boolean
   // Keeps entry in _latest if it was computed from the latest box values.
   _keepIfLatest(entry: Entry): void
@@ -210,15 +214,20 @@ const ignoreRejection = (result: unknown) => {
   }
 }
 
+// Stops at the first read that differs. A pure function reads the same next
+// source after the same values, so this reads nothing a new computation
+// would not. A derived value can give a newer entry for the same box values,
+// computed while this one was not read; then this result is stale.
 const isCurrent = (
   entry: Entry,
   readBox: ReadBox,
   readDerived: ReadDerived,
 ): boolean =>
-  entry.sources.every(([box, value]) => Object.is(readBox(box), value)) &&
-  // Same box values can still mean a newer nested result, computed while
-  // this one was not read; then this result is stale.
-  entry.nested.every((inner) => readDerived(inner.owner) === inner)
+  entry.reads.every(([source, value, isDerived]) =>
+    isDerived
+      ? readDerived(source as DerivedImpl) === value
+      : Object.is(readBox(source as AnyBox), value),
+  )
 
 const keepIfLatest = (entry: Entry): void => {
   if (matchesLatest(entry)) {
@@ -279,8 +288,8 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
       if (computing.has(derived)) {
         throw new Error('A derived value depends on itself')
       }
+      const reads: Read[] = []
       const sources: Source[] = []
-      const nested: Entry[] = []
       let active = true
       // The first error get threw. React suspends a render by throwing from
       // a read, so the computation ends with it even if fn caught it, or if
@@ -293,12 +302,13 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
         try {
           if (isDerived(source)) {
             const entry = readDerived(source as unknown as DerivedImpl)
+            reads.push([source as object, entry, true])
             sources.push(...entry.sources)
-            nested.push(entry)
             return entry.result as V
           }
           getBoxState(source)
           const value = readBox(source as AnyBox)
+          reads.push([source as object, value, false])
           sources.push([source as AnyBox, value])
           return value as V
         } catch (error) {
@@ -314,7 +324,7 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
           ignoreRejection(result)
           throw failure.error
         }
-        entry = { owner: derived, sources, nested, result }
+        entry = { owner: derived, reads, sources, result }
       } catch (error) {
         failedReads?.push(...sources.map(([box]) => box))
         throw failure ? failure.error : error
