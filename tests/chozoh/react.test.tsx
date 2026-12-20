@@ -1,6 +1,8 @@
 import React, { Suspense, act, use, useState } from 'react'
+import { PassThrough } from 'node:stream'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
+import { renderToPipeableStream } from 'react-dom/server.node'
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import {
   action,
@@ -245,6 +247,51 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     const Label = () => <p>{useDerived(label)}</p>
     expect(renderToString(<Label />)).toBe('<p>1:2</p>')
     expect(renderToString(<Label />)).toBe('<p>1:3</p>')
+  })
+
+  it('fetches once per request when server requests stream at the same time', async () => {
+    const answers: ((name: string) => void)[] = []
+    const userId = box(1)
+    const user = derive(async (get) => {
+      get(userId)
+      return new Promise<string>((resolve) => answers.push(resolve))
+    })
+    const User = ({ tag }: { tag: string }) => (
+      <p>
+        {tag}:{use(useDerived(user))}
+      </p>
+    )
+    const App = () => (
+      <Suspense fallback={<p>loading</p>}>
+        <User tag="a" />
+        <User tag="b" />
+      </Suspense>
+    )
+    const request = () =>
+      new Promise<string>((resolve, reject) => {
+        let html = ''
+        const out = new PassThrough()
+        out.on('data', (chunk) => (html += chunk))
+        out.on('end', () => resolve(html))
+        const { pipe } = renderToPipeableStream(<App />, {
+          onShellReady: () => pipe(out),
+          onError: reject,
+        })
+      })
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
+    const first = request()
+    await wait()
+    const second = request()
+    await wait()
+    // Both components of a request share one fetch.
+    expect(answers.length).toBe(2)
+    answers[1]!('second')
+    await wait()
+    answers[0]!('first')
+    const text = (html: string) => html.replace(/<!-- -->/g, '')
+    expect(text(await first)).toContain('<p>a:first</p><p>b:first</p>')
+    expect(text(await second)).toContain('<p>a:second</p><p>b:second</p>')
+    expect(answers.length).toBe(2)
   })
 
   it('hydrates a derived value from initial values, then shows the latest', async () => {
