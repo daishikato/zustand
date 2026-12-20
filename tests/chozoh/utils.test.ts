@@ -21,7 +21,7 @@ const createMemoryStorage = <T>(initial: Record<string, T> = {}) => {
       callbacks.set(key, callback)
       return () => callbacks.delete(key)
     },
-  } satisfies Storage<T>
+  }
   const changeFromOutside = (key: string, value: T) => {
     data.set(key, value)
     callbacks.get(key)?.()

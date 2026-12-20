@@ -461,7 +461,7 @@ describe('derive', () => {
   })
 
   it('throws on a cycle', () => {
-    const self: { value?: ReturnType<typeof derive<number>> } = {}
+    const self: { value?: Derived<number> } = {}
     self.value = derive((get): number => get(self.value!) + 1)
     expect(action((get) => get(self.value!))).toThrow(
       'A derived value depends on itself',
