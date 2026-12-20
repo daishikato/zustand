@@ -1,4 +1,4 @@
-import React, { Suspense, act, use, useState } from 'react'
+import React, { Suspense, act, createContext, use, useState } from 'react'
 import { PassThrough } from 'node:stream'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
@@ -11,7 +11,7 @@ import {
   unstable_bindBoxApi,
   useDerived,
 } from 'zustand/chozoh'
-import type { Box } from 'zustand/chozoh'
+import type { Box, Derived } from 'zustand/chozoh'
 import { withStorage } from 'zustand/chozoh/utils'
 
 // These tests need React's experimental store (react/react#38728), which no
@@ -39,6 +39,22 @@ const mount = async (element: React.ReactNode) => {
 }
 
 const setter = <T,>(b: Box<T>) => action((_get, set, value: T) => set(b, value))
+
+// Streams a server render and resolves with the whole HTML.
+const streamHtml = (element: React.ReactNode) =>
+  new Promise<string>((resolve, reject) => {
+    let html = ''
+    const out = new PassThrough()
+    out.on('data', (chunk) => (html += chunk))
+    out.on('end', () => resolve(html))
+    const { pipe } = renderToPipeableStream(element, {
+      onShellReady: () => pipe(out),
+      onError: reject,
+    })
+  })
+const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
+// Drops the separators React puts between adjacent text.
+const text = (html: string) => html.replace(/<!-- -->/g, '')
 
 // A fetch stand-in whose requests are resolved by the test.
 const createFetcher = () => {
@@ -267,31 +283,102 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
         <User tag="b" />
       </Suspense>
     )
-    const request = () =>
-      new Promise<string>((resolve, reject) => {
-        let html = ''
-        const out = new PassThrough()
-        out.on('data', (chunk) => (html += chunk))
-        out.on('end', () => resolve(html))
-        const { pipe } = renderToPipeableStream(<App />, {
-          onShellReady: () => pipe(out),
-          onError: reject,
-        })
-      })
-    const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
-    const first = request()
+    const first = streamHtml(<App />)
     await wait()
-    const second = request()
+    const second = streamHtml(<App />)
     await wait()
     // Both components of a request share one fetch.
     expect(answers.length).toBe(2)
     answers[1]!('second')
     await wait()
     answers[0]!('first')
-    const text = (html: string) => html.replace(/<!-- -->/g, '')
     expect(text(await first)).toContain('<p>a:first</p><p>b:first</p>')
     expect(text(await second)).toContain('<p>a:second</p><p>b:second</p>')
     expect(answers.length).toBe(2)
+  })
+
+  it('keeps boxes created per request apart, then hydrates each page', async () => {
+    const requests: string[] = []
+    const answers: ((bio: string) => void)[] = []
+    const fetchBio = (name: string) => {
+      requests.push(name)
+      return new Promise<string>((resolve) => answers.push(resolve))
+    }
+    type Boxes = { user: Box<string>; bio: Derived<Promise<string>> }
+    const UserBoxes = createContext<Boxes | null>(null)
+    // The boxes each page created last, for writing from the test.
+    const created = new Map<string, Boxes>()
+    // The pattern the docs give for per-request data: boxes created in a
+    // component above every Suspense boundary, passed down through context.
+    const UserProvider = (props: {
+      name: string
+      children: React.ReactNode
+    }) => {
+      const [boxes] = useState(() => {
+        const user = box(props.name)
+        const bio = derive((get) => fetchBio(get(user)))
+        return { user, bio }
+      })
+      created.set(props.name, boxes)
+      return <UserBoxes value={boxes}>{props.children}</UserBoxes>
+    }
+    const useBoxes = () => use(UserBoxes)!
+    const Name = () => <h1>{use(useBoxes().user)}</h1>
+    const Bio = () => <p>{use(useDerived(useBoxes().bio))}</p>
+    const App = ({ name }: { name: string }) => (
+      <UserProvider name={name}>
+        <Name />
+        <Suspense fallback={<p>loading</p>}>
+          <Bio />
+        </Suspense>
+      </UserProvider>
+    )
+
+    // Two requests render at the same time; the second is answered first.
+    const adaPage = streamHtml(<App name="ada" />)
+    await wait()
+    const bobPage = streamHtml(<App name="bob" />)
+    await wait()
+    expect(requests).toEqual(['ada', 'bob'])
+    answers[1]!('bob bio')
+    await wait()
+    answers[0]!('ada bio')
+    const pages = { ada: text(await adaPage), bob: text(await bobPage) }
+    expect(pages.ada).toContain('<h1>ada</h1>')
+    expect(pages.ada).toContain('<p>ada bio</p>')
+    expect(pages.ada).not.toContain('bob')
+    expect(pages.bob).toContain('<h1>bob</h1>')
+    expect(pages.bob).toContain('<p>bob bio</p>')
+    expect(pages.bob).not.toContain('ada')
+
+    // Each page hydrates with boxes of its own. The client fetches again,
+    // because results aren't sent to the client.
+    const errors: unknown[] = []
+    const hydrate = async (name: 'ada' | 'bob') => {
+      const container = document.createElement('div')
+      container.innerHTML = pages[name]
+      await act(async () => {
+        const root = hydrateRoot(container, <App name={name} />, {
+          onRecoverableError: (error) => errors.push(error),
+        })
+        roots.push(() => root.unmount())
+      })
+      return container
+    }
+    const views = [await hydrate('ada'), await hydrate('bob')]
+    expect(requests).toEqual(['ada', 'bob', 'ada', 'bob'])
+    await act(async () => answers[2]!('ada bio'))
+    await act(async () => answers[3]!('bob bio'))
+    expect(errors).toEqual([])
+    expect(views[0]).toHaveTextContent('adaada bio')
+    expect(views[1]).toHaveTextContent('bobbob bio')
+
+    // A write to one page's box updates only that page.
+    await act(async () => setter(created.get('ada')!.user)('grace'))
+    expect(requests).toEqual(['ada', 'bob', 'ada', 'bob', 'grace'])
+    await act(async () => answers[4]!('grace bio'))
+    expect(views[0]).toHaveTextContent('gracegrace bio')
+    expect(views[1]).toHaveTextContent('bobbob bio')
   })
 
   it('hydrates a derived value from initial values, then shows the latest', async () => {
