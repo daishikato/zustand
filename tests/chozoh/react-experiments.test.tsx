@@ -272,6 +272,49 @@ describe.skipIf(!hasStore)(
       expect(view).toHaveTextContent('user 2')
       expect(requests).toEqual([1, 2])
     })
+
+    it('tells 0 and -0 apart when a suspended mount retries', async () => {
+      const requests: number[] = []
+      const resolvers = new Map<number, () => void>()
+      const x = box(0)
+      const reciprocal = derive(async (get) => {
+        const value = 1 / get(x)
+        requests.push(value)
+        await new Promise<void>((resolve) => resolvers.set(value, resolve))
+        return value
+      })
+      const Reciprocal = () => <p>{String(use(useDerived(reciprocal)))}</p>
+      const view = await mount(
+        <Suspense fallback={<p>loading</p>}>
+          <Reciprocal />
+        </Suspense>,
+      )
+      await act(async () => setter(x)(-0))
+      await act(async () => resolvers.forEach((resolve) => resolve()))
+      expect(requests).toEqual([Infinity, -Infinity])
+      expect(view).toHaveTextContent('-Infinity')
+    })
+
+    it('treats NaN as one value when a suspended mount retries', async () => {
+      const { requests, fetchUser, respond } = createFetcher()
+      const userId = box(NaN)
+      const other = box(0)
+      const user = derive(async (get) => fetchUser(get(userId)))
+      const User = () => (
+        <p>
+          {use(useDerived(user))}:{use(other)}
+        </p>
+      )
+      const view = await mount(
+        <Suspense fallback={<p>loading</p>}>
+          <User />
+        </Suspense>,
+      )
+      await act(async () => setter(other)(1))
+      await respond(NaN)
+      expect(view).toHaveTextContent('user NaN:1')
+      expect(requests).toEqual([NaN])
+    })
   },
 )
 
@@ -786,5 +829,103 @@ describe.skipIf(!hasStore)('experiments: diamonds', () => {
     await act(async () => setter(x)(2))
     expect(view).toHaveTextContent('3,203,20')
     expect(runs).toEqual({ left: 2, right: 2, both: 2 })
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: first readers', () => {
+  it('fetches a first reader again on each urgent commit during its transition', async () => {
+    const { requests, fetchUser, respond } = createFetcher()
+    const show = box(false)
+    const userId = box(1)
+    const user = derive(async (get) => fetchUser(get(userId)))
+    let bump = () => {}
+    const User = () => <p>{use(useDerived(user))}</p>
+    const Gate = () => (use(show) ? <User /> : <p>idle</p>)
+    const App = () => {
+      const [tick, setTick] = useState(0)
+      bump = () => setTick((n) => n + 1)
+      return (
+        <>
+          <p>tick {tick}</p>
+          <Suspense fallback={<p>loading</p>}>
+            <Gate />
+          </Suspense>
+        </>
+      )
+    }
+    const view = await mount(<App />)
+    // The first reader suspends in the store transition, which keeps showing
+    // the old content.
+    await act(async () => setter(show)(true))
+    expect(requests).toEqual([1])
+    // Each urgent commit moves the transition to a new lane, which drops its
+    // cache() entries. Nothing has committed, so no slot holds the result.
+    for (let i = 0; i < 3; i++) {
+      await act(async () => bump())
+    }
+    expect(view).toHaveTextContent('tick 3idle')
+    expect(requests).toEqual([1, 1, 1, 1])
+    await respond(1)
+    expect(view).toHaveTextContent('tick 3user 1')
+  })
+
+  it('computes once in a hidden Activity, and once per write while hidden', async () => {
+    const { Activity } = React as unknown as {
+      Activity: React.ComponentType<{
+        mode: 'visible' | 'hidden'
+        children: React.ReactNode
+      }>
+    }
+    const count = box(1)
+    let computes = 0
+    const doubled = derive((get) => {
+      computes++
+      return get(count) * 2
+    })
+    const { requests, fetchUser, respond } = createFetcher()
+    const user = derive(async (get) => fetchUser(get(count)))
+    let bump = () => {}
+    let setMode = (_mode: 'visible' | 'hidden') => {}
+    const Label = ({ tick }: { tick: number }) => (
+      <p>
+        {useDerived(doubled)}:{tick}
+      </p>
+    )
+    const User = () => <p>{use(useDerived(user))}</p>
+    const App = () => {
+      const [tick, setTick] = useState(0)
+      const [mode, setModeState] = useState<'visible' | 'hidden'>('hidden')
+      bump = () => setTick((n) => n + 1)
+      setMode = setModeState
+      return (
+        <>
+          <p>tick {tick}</p>
+          <Activity mode={mode}>
+            <Label tick={tick} />
+            <Suspense fallback={<p>loading</p>}>
+              <User />
+            </Suspense>
+          </Activity>
+        </>
+      )
+    }
+    const view = await mount(<App />)
+    for (let i = 0; i < 3; i++) {
+      await act(async () => bump())
+    }
+    expect(computes).toBe(1)
+    expect(requests).toEqual([1])
+    await respond(1)
+    await act(async () => setMode('visible'))
+    expect(view).toHaveTextContent('tick 32:3user 1')
+    await act(async () => setMode('hidden'))
+    await act(async () => setter(count)(2))
+    await act(async () => bump())
+    expect(computes).toBe(2)
+    expect(requests).toEqual([1, 2])
+    await respond(2)
+    await act(async () => setMode('visible'))
+    expect(view).toHaveTextContent('tick 44:4user 2')
+    expect([computes, requests]).toEqual([2, [1, 2]])
   })
 })

@@ -87,6 +87,13 @@ const getStep: (...key: unknown[]) => Step = React.cache(
   (..._key: unknown[]): Step => ({}),
 )
 
+// React's cache() keys primitive arguments with a Map, which treats 0 and -0
+// as one key. chozoh compares values with Object.is, so -0 gets its own key.
+// NaN is one key in both.
+const NEGATIVE_ZERO = {}
+const toKey = (value: unknown): unknown =>
+  Object.is(value, -0) ? NEGATIVE_ZERO : value
+
 // Follows the reads earlier computations made, in order, reading each source
 // at this render's version, as the slot check does.
 const findInFlight = (
@@ -102,7 +109,7 @@ const findInFlight = (
       source,
       isDerived
         ? readDerived(source as DerivedImpl)
-        : readBox(source as AnyBox<unknown>),
+        : toKey(readBox(source as AnyBox<unknown>)),
     )
     step = getStep(...key)
   }
@@ -113,7 +120,7 @@ const keepInFlight = (entry: Entry): void => {
   const key: unknown[] = [entry.owner]
   for (const [source, value, isDerived] of entry.reads) {
     getStep(...key).next = [source, isDerived]
-    key.push(source, value)
+    key.push(source, toKey(value))
   }
   getStep(...key).entry = entry
 }

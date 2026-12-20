@@ -202,6 +202,42 @@ describe('subscribe', () => {
     expect(later).toHaveBeenCalledWith(1)
   })
 
+  it('rethrows an error from a later pass from the outermost action', () => {
+    const a = box(0)
+    const b = box(0)
+    const updateA = action((_get, set) => set(a, 1))
+    const updateB = action((_get, set) => set(b, 1))
+    let updateBReturned = false
+    subscribe(a, () => {
+      updateB()
+      updateBReturned = true
+    })
+    subscribe(b, () => {
+      throw new Error('failed')
+    })
+    expect(updateA).toThrow('failed')
+    expect(updateBReturned).toBe(true)
+  })
+
+  it('notifies actions run in one pass together in the next pass', () => {
+    const a = box(0)
+    const b = box(0)
+    const c = box(0)
+    const setBox = action((_get, set, target: typeof b, value: number) =>
+      set(target, value),
+    )
+    const seen: string[] = []
+    subscribe(a, () => {
+      setBox(b, 1)
+      setBox(b, 2)
+      setBox(c, 1)
+    })
+    subscribe(b, (value) => seen.push(`b:${value}`))
+    subscribe(c, (value) => seen.push(`c:${value}`))
+    setBox(a, 1)
+    expect(seen).toEqual(['b:2', 'c:1'])
+  })
+
   it('runs on changes only, and stops after unsubscribing', () => {
     const count = box(0)
     const listener = vi.fn()
