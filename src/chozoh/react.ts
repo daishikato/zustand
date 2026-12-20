@@ -1,9 +1,20 @@
 import React from 'react'
 import {
-  type Box,
+  type Box as AnyBox,
   type Derived,
   unstable_bindBoxApi,
 } from '../chozoh/vanilla.ts'
+
+declare const REACT_BOX: unique symbol
+
+/**
+ * A box backed by React's store. React's `use` accepts only this box type, so
+ * passing a box from another binding to `use` is a type error. Actions,
+ * derived values and subscriptions take boxes of any binding.
+ */
+export interface Box<T> extends AnyBox<T> {
+  readonly [REACT_BOX]: true
+}
 
 declare module 'react' {
   interface RendererUsable<T> {
@@ -23,7 +34,7 @@ type Entry = {
   ])[]
   readonly result: unknown
 }
-type ReadBox = (box: Box<unknown>) => unknown
+type ReadBox = (box: AnyBox<unknown>) => unknown
 type ReadDerived = (derived: DerivedImpl) => Entry
 type DerivedImpl = {
   _committed: Entry | undefined
@@ -39,7 +50,7 @@ const reactSet = new WeakMap<object, ReactStore['set']>()
  * Creates a box backed by React's experimental store. Components read it with
  * `use(box)`, and actions write it.
  */
-export const box: <T>(initial: T) => Box<T> = unstable_bindBoxApi(
+export const box = unstable_bindBoxApi(
   (initial): ReactStore => {
     const createStore = (
       React as unknown as {
@@ -61,7 +72,7 @@ export const box: <T>(initial: T) => Box<T> = unstable_bindBoxApi(
   (store, value) => {
     ;(reactSet.get(store) as ReactStore['set']).call(store, value)
   },
-)
+) as <T>(initial: T) => Box<T>
 
 // Results computed by renders that have not committed, one per version:
 // keyed by the derived value and its reads in order, each a source and the
@@ -91,7 +102,7 @@ const findInFlight = (
       source,
       isDerived
         ? readDerived(source as DerivedImpl)
-        : readBox(source as Box<unknown>),
+        : readBox(source as AnyBox<unknown>),
     )
     step = getStep(...key)
   }
@@ -111,10 +122,12 @@ const keepInFlight = (entry: Entry): void => {
 // Every `use` call here runs while `useDerived` runs.
 function useEntry(derived: DerivedImpl): Entry {
   // Each box is read with `use` once per call.
-  const values = new Map<Box<unknown>, unknown>()
-  const useRead = (source: Box<unknown>): unknown => {
+  const values = new Map<AnyBox<unknown>, unknown>()
+  // A derived value may read a box of another binding, which `use` rejects at
+  // runtime.
+  const useRead = (source: AnyBox<unknown>): unknown => {
     if (!values.has(source)) {
-      values.set(source, React.use(source))
+      values.set(source, React.use(source as Box<unknown>))
     }
     return values.get(source)
   }

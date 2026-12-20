@@ -93,21 +93,28 @@ const unsubscribeWhenCollected = new FinalizationRegistry<() => void>(
   (unsubscribe) => unsubscribe(),
 )
 
+// The value type of a box, so withStorage can return the box type it was
+// given, such as the React entry's box.
+type BoxValue<B> = B extends Box<infer T> ? T : never
+
 /**
  * Loads `box` from storage now, and saves every later change. With a schema,
  * stored data is validated, and invalid data leaves the box as it is.
  * Returns the box.
  */
-export function withStorage<T>(
-  box: Box<T>,
+export function withStorage<B extends Box<any>>(
+  box: B,
   key: string,
-  options?: { storage?: Storage<T> },
-): Box<T>
-export function withStorage<T>(
-  box: Box<T>,
+  options?: { storage?: Storage<BoxValue<B>> },
+): B
+export function withStorage<B extends Box<any>>(
+  box: B,
   key: string,
-  options: { schema: StandardSchemaV1<unknown, T>; storage?: Storage<unknown> },
-): Box<T>
+  options: {
+    schema: StandardSchemaV1<unknown, BoxValue<B>>
+    storage?: Storage<unknown>
+  },
+): B
 export function withStorage<T>(
   box: Box<T>,
   key: string,

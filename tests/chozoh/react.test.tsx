@@ -1,9 +1,16 @@
 import React, { Suspense, act, use, useState } from 'react'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { action, box, derive, useDerived } from 'zustand/chozoh'
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import {
+  action,
+  box,
+  derive,
+  unstable_bindBoxApi,
+  useDerived,
+} from 'zustand/chozoh'
 import type { Box } from 'zustand/chozoh'
+import { withStorage } from 'zustand/chozoh/utils'
 
 // These tests need React's experimental store (react/react#38728), which no
 // published React has yet. Without it, they are skipped.
@@ -257,5 +264,23 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     })
     expect(errors).toEqual([])
     expect(container).toHaveTextContent('10')
+  })
+})
+
+describe('types', () => {
+  it('lets use accept only React boxes', () => {
+    const otherBox = unstable_bindBoxApi(
+      () => ({}),
+      () => {},
+    )
+    // Never rendered: tsc checks the calls.
+    const TypeChecks = () => {
+      // @ts-expect-error a box of another binding isn't a React store
+      use(otherBox(0))
+      const count = withStorage(box(0), 'count')
+      expectTypeOf(count).toEqualTypeOf<Box<number>>()
+      return use(count)
+    }
+    expect(TypeChecks).toBeTypeOf('function')
   })
 })
