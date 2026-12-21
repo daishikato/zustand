@@ -745,6 +745,61 @@ describe.skipIf(!hasStore)('experiments: form and async actions', () => {
     errors.mockRestore()
   })
 
+  // React issue, found by the randomized tests: when an async action held by
+  // a transition writes a box that has a suspended transition write, an
+  // urgent render shows the suspended value, not the committed one. useState
+  // shows the committed value. Marked to fail until React fixes it.
+  it.fails(
+    'shows the committed value in an urgent render while a held action writes',
+    async () => {
+      const id = box(0)
+      const { fetchUser, respond } = createFetcher()
+      const user = derive((get) => fetchUser(get(id)))
+      const frames: string[] = []
+      let tick = () => {}
+      let start: (fn: () => Promise<void>) => void = () => {}
+      const Show = ({ t }: { t: number }) => {
+        const value = use(id)
+        useLayoutEffect(() => {
+          frames.push(`${t}:${value}`)
+        })
+        return null
+      }
+      const User = () => <p>{use(useDerived(user))}</p>
+      const App = () => {
+        const [t, setT] = useState(0)
+        const [, startTransition] = useTransition()
+        tick = () => setT((n) => n + 1)
+        start = (fn) => startTransition(fn)
+        return (
+          <>
+            <Show t={t} />
+            <Suspense fallback="loading">
+              <User />
+            </Suspense>
+          </>
+        )
+      }
+      await mount(<App />)
+      await respond(0)
+      // The write suspends on the fetch for 4, so 0 stays committed.
+      await act(async () => setter(id)(4))
+      const gate = createGate()
+      const hold = action(async (_get, set) => {
+        set(id, 7)
+        await gate.promise
+      })
+      await act(async () => start(() => hold()))
+      frames.length = 0
+      await act(async () => tick())
+      try {
+        expect(frames).toEqual(['1:0'])
+      } finally {
+        await gate.open()
+      }
+    },
+  )
+
   it('loses an update when overlapping actions read before an await', async () => {
     const { a, InTransition, start } = createPending()
     const gates = [createGate(), createGate()]
@@ -961,6 +1016,83 @@ describe.skipIf(!hasStore)('experiments: first readers', () => {
     await respond(1)
     expect(view).toHaveTextContent('tick 3user 1')
   })
+
+  // An action writes a shown box and a box nothing reads yet, like the text
+  // of a closed dialog. The fetch for the shown box holds both.
+  const createUnreadPair = () => {
+    const { fetchUser, respond } = createFetcher()
+    const id = box(0)
+    const note = box('old')
+    const user = derive((get) => fetchUser(get(id)))
+    const save = action((_get, set) => {
+      set(id, 1)
+      set(note, 'new')
+    })
+    const frames: string[] = []
+    let tick = () => {}
+    let open = () => {}
+    const User = ({ t }: { t: number }) => (
+      <p>
+        {t} {use(useDerived(user))}
+      </p>
+    )
+    const Note = () => {
+      const value = use(note)
+      useLayoutEffect(() => {
+        frames.push(value)
+      })
+      return <p>{value}</p>
+    }
+    const App = () => {
+      const [t, setT] = useState(0)
+      const [shown, setShown] = useState(false)
+      tick = () => setT((n) => n + 1)
+      open = () => setShown(true)
+      return (
+        <>
+          <Suspense fallback="loading">
+            <User t={t} />
+          </Suspense>
+          {shown && <Note />}
+        </>
+      )
+    }
+    return {
+      app: <App />,
+      respond,
+      save,
+      frames,
+      tick: () => tick(),
+      open: () => open(),
+    }
+  }
+
+  it('mounts a first reader at the committed value while a write in its event suspends', async () => {
+    const { app, respond, save, frames, open } = createUnreadPair()
+    const view = await mount(app)
+    await respond(0)
+    await act(async () => save())
+    await act(async () => open())
+    expect(frames).toEqual(['old'])
+    await respond(1)
+    expect(view).toHaveTextContent('0 user 1new')
+  })
+
+  it.fails(
+    'mounts a first reader at the committed value after an urgent render during that write',
+    async () => {
+      const { app, respond, save, frames, tick, open } = createUnreadPair()
+      await mount(app)
+      await respond(0)
+      await act(async () => save())
+      // The urgent render moves the suspended write to a new lane. React
+      // carries over the committed value only for boxes a mounted component
+      // read, so the note's is gone.
+      await act(async () => tick())
+      await act(async () => open())
+      expect(frames).toEqual(['old'])
+    },
+  )
 
   it('computes once in a hidden Activity, and once per write while hidden', async () => {
     const { Activity } = React as unknown as {
