@@ -1,4 +1,5 @@
 import React, {
+  Component,
   StrictMode,
   Suspense,
   act,
@@ -14,6 +15,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { action, box, derive, subscribe, useDerived } from 'zustand/chozoh'
 import type { Box } from 'zustand/chozoh'
+import { withStorage } from 'zustand/chozoh/utils'
 
 // Experiments that check the design's claims against React's experimental
 // store (react/react#38728). Without it, they are skipped.
@@ -525,6 +527,51 @@ const createPending = () => {
 const submit = (view: HTMLElement) =>
   act(async () => view.querySelector('form')?.requestSubmit())
 
+// Records the frames of a status box and a data box, and what storage saves of
+// the status, around an async action that fails after an await.
+const createFailingSave = () => {
+  const status = box('idle')
+  const data = box(0)
+  const saved: string[] = []
+  withStorage(status, 'status', {
+    storage: {
+      getItem: () => undefined,
+      setItem: (_key, value) => void saved.push(value),
+    },
+  })
+  const frames: string[] = []
+  const Watch = () => {
+    const s = use(status)
+    const d = use(data)
+    useLayoutEffect(() => {
+      frames.push(`${s} ${d}`)
+    })
+    return null
+  }
+  const gate = createGate()
+  const save = action(async (_get, set) => {
+    set(status, 'saving')
+    await gate.promise
+    set(data, 1)
+    throw new Error('failed')
+  })
+  return { saved, frames, Watch, gate, save }
+}
+
+class Catch extends Component<
+  { children: React.ReactNode },
+  { error?: Error }
+> {
+  state: { error?: Error } = {}
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+  render() {
+    const { error } = this.state
+    return error ? <p>caught {error.message}</p> : this.props.children
+  }
+}
+
 describe.skipIf(!hasStore)('experiments: form and async actions', () => {
   it('runs as a form action that receives FormData', async () => {
     const quantity = box(0)
@@ -650,6 +697,52 @@ describe.skipIf(!hasStore)('experiments: form and async actions', () => {
     await submit(view)
     await gate.open()
     expect(frames).toEqual(['idle 0 0', 'pending 0 0', 'idle 1 11'])
+  })
+
+  it('commits every write of a failed async action, after storage saved the first', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { saved, frames, Watch, gate, save } = createFailingSave()
+    const { InTransition, start } = createPending()
+    const view = await mount(
+      <>
+        <Watch />
+        <Catch>
+          <InTransition />
+        </Catch>
+      </>,
+    )
+    await act(async () => start(() => save()))
+    // Storage saves the write before the await; the screen still shows idle.
+    expect(saved).toEqual(['saving'])
+    expect(frames).toEqual(['idle 0'])
+
+    // React commits both writes at once and the boundary catches the error.
+    // Nothing rolls back, on screen or in storage.
+    await gate.open()
+    expect(frames).toEqual(['idle 0', 'saving 1'])
+    expect(view).toHaveTextContent('caught failed')
+    expect(saved).toEqual(['saving'])
+    errors.mockRestore()
+  })
+
+  it('commits every write of a failed form action, then reaches the error boundary', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { saved, frames, Watch, gate, save } = createFailingSave()
+    const view = await mount(
+      <>
+        <Watch />
+        <Catch>
+          <form action={save} />
+        </Catch>
+      </>,
+    )
+    await submit(view)
+    expect(saved).toEqual(['saving'])
+    expect(frames).toEqual(['idle 0'])
+    await gate.open()
+    expect(frames).toEqual(['idle 0', 'saving 1'])
+    expect(view).toHaveTextContent('caught failed')
+    errors.mockRestore()
   })
 
   it('loses an update when overlapping actions read before an await', async () => {
