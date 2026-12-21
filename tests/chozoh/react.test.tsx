@@ -3,7 +3,15 @@ import { PassThrough } from 'node:stream'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import { renderToPipeableStream } from 'react-dom/server.node'
-import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import {
+  afterEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import {
   action,
   box,
@@ -13,7 +21,7 @@ import {
   useDerived,
 } from 'zustand/chozoh'
 import type { Box, Derived } from 'zustand/chozoh'
-import { withStorage } from 'zustand/chozoh/utils'
+import { withDevtools, withStorage } from 'zustand/chozoh/utils'
 
 // These tests need React's experimental store (react/react#38728), which no
 // published React has yet. Without it, they are skipped.
@@ -98,6 +106,50 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     expect(view).toHaveTextContent('1')
     expect(action((get) => get(count))()).toBe(1)
     expect(callback).toHaveBeenCalledWith(1)
+  })
+
+  it('reports a derived value’s result to React DevTools', async () => {
+    const count = box(2)
+    const doubled = derive((get) => ({ value: get(count) * 2 }))
+    const debugValue = vi.spyOn(React, 'useDebugValue')
+    onTestFinished(() => debugValue.mockRestore())
+    const Doubled = () => <p>{useDerived(doubled).value}</p>
+    const view = await mount(<Doubled />)
+    expect(view).toHaveTextContent('4')
+    expect(debugValue).toHaveBeenLastCalledWith({ value: 4 })
+    await act(async () => setter(count)(3))
+    expect(debugValue).toHaveBeenLastCalledWith({ value: 6 })
+  })
+
+  it('shows a jump from Redux DevTools on screen', async () => {
+    let dispatch = (_message: unknown) => {}
+    const send = vi.fn()
+    vi.stubGlobal('__REDUX_DEVTOOLS_EXTENSION__', {
+      connect: () => ({
+        init: () => {},
+        send,
+        subscribe: (listener: typeof dispatch) => {
+          dispatch = listener
+        },
+      }),
+    })
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const count = withDevtools(box(0), 'count')
+    const Counter = () => <p>{use(count)}</p>
+    const view = await mount(<Counter />)
+    await act(async () => setter(count)(1))
+    expect(view).toHaveTextContent('1')
+    await act(async () =>
+      dispatch({
+        type: 'DISPATCH',
+        payload: { type: 'JUMP_TO_STATE' },
+        state: '0',
+      }),
+    )
+    expect(view).toHaveTextContent('0')
+    expect(send.mock.calls).toEqual([[{ type: 'set' }, 1]])
   })
 
   it('shares one derived result across components and renders', async () => {

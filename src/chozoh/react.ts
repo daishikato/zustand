@@ -192,5 +192,6 @@ export function useDerived<T>(derived: Derived<T>): T {
   React.useLayoutEffect(() => {
     commit(entry)
   }, [entry])
+  React.useDebugValue(entry.result)
   return entry.result as T
 }

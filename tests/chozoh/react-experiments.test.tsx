@@ -46,6 +46,51 @@ const mount = async (element: React.ReactNode) => {
 
 const setter = <T,>(b: Box<T>) => action((_get, set, value: T) => set(b, value))
 
+// React DevTools' hook inspector, built from the PR. Without it, the DevTools
+// experiments are skipped.
+type HookNode = { name: string; value: unknown; subHooks: HookNode[] }
+const debugToolsName = 'react-debug-tools'
+const debugTools = (await import(/* @vite-ignore */ debugToolsName).catch(
+  () => null,
+)) as { inspectHooksOfFiber: (fiber: unknown) => HookNode[] } | null
+
+// Inspects a component's hooks as DevTools does, with the browsers' default
+// stack depth.
+const inspectHooks = (container: HTMLElement, type: unknown) => {
+  const key = Object.keys(container).find((name) =>
+    name.startsWith('__reactContainer$'),
+  ) as string
+  // The container keeps the first root fiber; its root points at the
+  // current tree.
+  type Fiber = { type: unknown; child: Fiber | null; sibling: Fiber | null }
+  const host = (
+    container as unknown as Record<string, { stateNode: { current: Fiber } }>
+  )[key]!
+  const stack: (Fiber | null)[] = [host.stateNode.current]
+  let fiber: Fiber | null | undefined
+  while ((fiber = stack.pop()) !== undefined) {
+    if (fiber?.type === type) {
+      break
+    }
+    if (fiber) {
+      stack.push(fiber.sibling, fiber.child)
+    }
+  }
+  const limit = Error.stackTraceLimit
+  Error.stackTraceLimit = 10
+  try {
+    const simplify = (nodes: HookNode[]): HookNode[] =>
+      nodes.map(({ name, value, subHooks }) => ({
+        name,
+        value,
+        subHooks: simplify(subHooks),
+      }))
+    return simplify(debugTools!.inspectHooksOfFiber(fiber))
+  } finally {
+    Error.stackTraceLimit = limit
+  }
+}
+
 // A fetch stand-in whose requests are resolved by the test.
 const createFetcher = () => {
   const requests: number[] = []
@@ -1352,5 +1397,39 @@ describe.skipIf(!hasStore)('experiments: first readers', () => {
     await act(async () => setMode('visible'))
     expect(view).toHaveTextContent('tick 44:4user 2')
     expect([computes, requests]).toEqual([2, [1, 2]])
+  })
+})
+
+describe.skipIf(!hasStore || !debugTools)('experiments: React DevTools', () => {
+  it('shows each box read, and a derived value’s result', async () => {
+    const count = box(1)
+    const price = box(100)
+    const total = derive((get) => ({ total: get(price) * get(count) }))
+    const Counter = () => <p>{use(count)}</p>
+    const Total = () => <p>{useDerived(total).total}</p>
+    const container = await mount(
+      <>
+        <Counter />
+        <Total />
+      </>,
+    )
+    await act(async () => setter(count)(2))
+    expect(container).toHaveTextContent('2200')
+    expect(inspectHooks(container, Counter)).toEqual([
+      { name: 'Store', value: 2, subHooks: [] },
+    ])
+    // With the default stack depth, the reads inside useDerived are too deep
+    // for DevTools to place under it, so they show beside it.
+    expect(inspectHooks(container, Total)).toEqual([
+      { name: 'Store', value: 100, subHooks: [] },
+      { name: 'Store', value: 2, subHooks: [] },
+      {
+        name: 'Derived',
+        value: { total: 200 },
+        subHooks: [
+          { name: 'LayoutEffect', value: expect.any(Function), subHooks: [] },
+        ],
+      },
+    ])
   })
 })

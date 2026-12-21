@@ -174,3 +174,67 @@ export function withStorage<T>(
   load(box)
   return box
 }
+
+type DevtoolsMessage = {
+  type: string
+  payload?: { type?: string }
+  state?: string
+}
+
+type DevtoolsConnection = {
+  init(state: unknown): void
+  send(action: { type: string }, state: unknown): void
+  subscribe(listener: (message: DevtoolsMessage) => void): unknown
+}
+
+/**
+ * Shows each change to `box` in the Redux DevTools extension under `name`,
+ * once per action, and writes the box when DevTools jumps to another state.
+ * Without the extension, it does nothing. Returns the box.
+ */
+export function withDevtools<B extends Box<any>>(box: B, name: string): B
+export function withDevtools<T>(box: Box<T>, name: string): Box<T> {
+  const extension = (
+    globalThis as {
+      __REDUX_DEVTOOLS_EXTENSION__?: {
+        connect(options: { name: string }): DevtoolsConnection
+      }
+    }
+  ).__REDUX_DEVTOOLS_EXTENSION__
+  if (!extension) {
+    return box
+  }
+  const connection = extension.connect({ name })
+  const read = action((get) => get(box))
+
+  // A value DevTools jumped to is not sent back.
+  let skip: { value: T } | undefined
+  const jump = action((_get, set, value: T) => {
+    skip = { value }
+    set(box, value)
+  })
+
+  subscribe(box, (value) => {
+    const jumped = skip
+    skip = undefined
+    if (!jumped || !Object.is(jumped.value, value)) {
+      connection.send({ type: 'set' }, value)
+    }
+  })
+  connection.subscribe((message) => {
+    if (message.type !== 'DISPATCH') {
+      return
+    }
+    const type = message.payload?.type
+    if (
+      (type === 'JUMP_TO_STATE' || type === 'JUMP_TO_ACTION') &&
+      message.state !== undefined
+    ) {
+      jump(JSON.parse(message.state))
+    } else if (type === 'COMMIT') {
+      connection.init(read())
+    }
+  })
+  connection.init(read())
+  return box
+}
