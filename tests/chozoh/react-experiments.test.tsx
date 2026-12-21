@@ -558,6 +558,43 @@ const createFailingSave = () => {
   return { saved, frames, Watch, gate, save }
 }
 
+// A status box saved to a storage that fails while `failing` is set, and an
+// async action that writes the status before and after an await.
+const createFlakyStorage = () => {
+  const status = box('idle')
+  const data = box(0)
+  const saved: string[] = []
+  const storage = { failing: false }
+  withStorage(status, 'status', {
+    storage: {
+      getItem: () => undefined,
+      setItem: (_key, value) => {
+        if (storage.failing) {
+          throw new Error('quota exceeded')
+        }
+        saved.push(value)
+      },
+    },
+  })
+  const frames: string[] = []
+  const Watch = () => {
+    const s = use(status)
+    const d = use(data)
+    useLayoutEffect(() => {
+      frames.push(`${s} ${d}`)
+    })
+    return null
+  }
+  const gate = createGate()
+  const save = action(async (_get, set) => {
+    set(status, 'saving')
+    await gate.promise
+    set(data, 1)
+    set(status, 'done')
+  })
+  return { status, saved, storage, frames, Watch, gate, save }
+}
+
 class Catch extends Component<
   { children: React.ReactNode },
   { error?: Error }
@@ -742,6 +779,74 @@ describe.skipIf(!hasStore)('experiments: form and async actions', () => {
     await gate.open()
     expect(frames).toEqual(['idle 0', 'saving 1'])
     expect(view).toHaveTextContent('caught failed')
+    errors.mockRestore()
+  })
+
+  it('keeps the last saved value when a save fails, and saves again only on a change', async () => {
+    const { status, saved, storage, frames, Watch } = createFlakyStorage()
+    await mount(<Watch />)
+    await act(async () => setter(status)('a'))
+    storage.failing = true
+    await expect(act(async () => setter(status)('b'))).rejects.toThrow(
+      'quota exceeded',
+    )
+    storage.failing = false
+    // Saving follows changes, so writing the same value again saves nothing.
+    // act doesn't render after its callback throws, so this act renders the
+    // refused value too: the screen shows it.
+    await act(async () => setter(status)('b'))
+    expect(frames).toEqual(['idle 0', 'a 0', 'b 0'])
+    expect(saved).toEqual(['a'])
+    await act(async () => setter(status)('c'))
+    expect(saved).toEqual(['a', 'c'])
+  })
+
+  it('shows a save that fails before an await at once, and runs the rest unheld', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { saved, storage, frames, Watch, gate, save } = createFlakyStorage()
+    const { InTransition, start } = createPending()
+    const view = await mount(
+      <>
+        <Watch />
+        <Catch>
+          <InTransition />
+        </Catch>
+      </>,
+    )
+    storage.failing = true
+    // The action throws before it returns its promise, so React never holds
+    // it: the first write commits and the error boundary catches the error.
+    await act(async () => start(() => save()))
+    expect(frames).toEqual(['idle 0', 'saving 0'])
+    expect(view).toHaveTextContent('caught quota exceeded')
+    storage.failing = false
+    // The rest of the action still runs, and commits on its own.
+    await gate.open()
+    expect(frames).toEqual(['idle 0', 'saving 0', 'done 1'])
+    expect(saved).toEqual(['done'])
+    errors.mockRestore()
+  })
+
+  it('commits a save that fails after an await with the action, then reaches the error boundary', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { saved, storage, frames, Watch, gate, save } = createFlakyStorage()
+    const { InTransition, start } = createPending()
+    const view = await mount(
+      <>
+        <Watch />
+        <Catch>
+          <InTransition />
+        </Catch>
+      </>,
+    )
+    await act(async () => start(() => save()))
+    expect(frames).toEqual(['idle 0'])
+    storage.failing = true
+    await gate.open()
+    expect(frames).toEqual(['idle 0', 'done 1'])
+    expect(view).toHaveTextContent('caught quota exceeded')
+    // Storage kept the status from before the await.
+    expect(saved).toEqual(['saving'])
     errors.mockRestore()
   })
 
