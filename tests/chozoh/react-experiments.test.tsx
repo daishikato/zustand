@@ -14,7 +14,7 @@ import { useFormStatus } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { action, box, derive, subscribe, useDerived } from 'zustand/chozoh'
-import type { Box } from 'zustand/chozoh'
+import type { Box, Derived } from 'zustand/chozoh'
 import { withStorage } from 'zustand/chozoh/utils'
 
 // Experiments that check the design's claims against React's experimental
@@ -977,6 +977,101 @@ describe.skipIf(!hasStore)('experiments: diamonds', () => {
     await act(async () => setter(x)(2))
     expect(view).toHaveTextContent('3,203,20')
     expect(runs).toEqual({ left: 2, right: 2, both: 2 })
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: deep nesting', () => {
+  // Each value adds one to the one before it, and the first reads the box.
+  const createChain = (depth: number) => {
+    const source = box(0)
+    const counts = { computes: 0 }
+    let last: Derived<number> = derive(
+      (get) => (counts.computes++, get(source)),
+    )
+    for (let i = 1; i < depth; i++) {
+      const prev = last
+      last = derive((get) => (counts.computes++, get(prev) + 1))
+    }
+    return { source, last, counts }
+  }
+
+  it('reads a chain of 1000 values with one compute each per version', async () => {
+    const { source, last, counts } = createChain(1000)
+    const Show = () => <p>{useDerived(last)}</p>
+    const view = await mount(<Show />)
+    await act(async () => setter(source)(1))
+    expect(view).toHaveTextContent('1000')
+    expect(counts.computes).toBe(2000)
+    // After a commit, an action reads the committed results.
+    const read = action((get) => get(last))
+    expect(read()).toBe(1000)
+    // A read outside render computes the next version, and the render that
+    // follows reuses it.
+    const writeAndRead = action((get, set) => {
+      set(source, 2)
+      return get(last)
+    })
+    await act(async () => expect(writeAndRead()).toBe(1001))
+    expect(view).toHaveTextContent('1001')
+    expect(counts.computes).toBe(3000)
+  })
+
+  it('reads 40 layers of diamonds with one compute per value per version', async () => {
+    const source = box(1)
+    const counts = { computes: 0 }
+    let x: Derived<number> = derive((get) => (counts.computes++, get(source)))
+    let y: Derived<number> = derive((get) => (counts.computes++, get(source)))
+    for (let i = 0; i < 40; i++) {
+      const [px, py] = [x, y]
+      x = derive((get) => (counts.computes++, (get(px) + get(py)) % 1000))
+      y = derive((get) => (counts.computes++, (get(px) * 3 + get(py)) % 1000))
+    }
+    const last = x
+    const Show = () => <p>{useDerived(last)}</p>
+    await mount(<Show />)
+    await act(async () => setter(source)(2))
+    // The last y is never read, so 81 values compute for each version.
+    expect(counts.computes).toBe(2 * 81)
+    expect(action((get) => get(last))()).toBe(392)
+  })
+
+  it('keeps a few versions of each value alive, whatever the number of writes', async () => {
+    const collectGarbage = async () => {
+      const v8 = await import('node:v8')
+      const vm = await import('node:vm')
+      v8.setFlagsFromString('--expose-gc')
+      const gc = vm.runInNewContext('gc') as () => void
+      for (let i = 0; i < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        gc()
+      }
+    }
+    const depth = 50
+    const results: WeakRef<object>[] = []
+    const keep = <T extends object>(result: T) => {
+      results.push(new WeakRef(result))
+      return result
+    }
+    const source = box(0)
+    let last: Derived<{ n: number }> = derive((get) => keep({ n: get(source) }))
+    for (let i = 1; i < depth; i++) {
+      const prev = last
+      last = derive((get) => keep({ n: get(prev).n + 1 }))
+    }
+    const alive = () => results.filter((result) => result.deref()).length
+    const Show = () => <p>{useDerived(last).n}</p>
+    const { show } = createContainer()
+    await act(async () => show(<Show />))
+    for (let i = 1; i <= 200; i++) {
+      await act(async () => setter(source)(i))
+    }
+    await collectGarbage()
+    expect(results.length).toBe(201 * depth)
+    expect(alive()).toBeLessThanOrEqual(4 * depth)
+    // Once unmounted, the committed slot of each value is all that's left.
+    await act(async () => show(null))
+    await collectGarbage()
+    expect(alive()).toBe(depth)
   })
 })
 

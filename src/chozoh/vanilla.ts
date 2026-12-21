@@ -236,15 +236,24 @@ const keepIfLatest = (entry: Entry): void => {
 }
 
 // Reuses the last committed or the latest result while it holds for the
-// latest values; otherwise computes a new one.
+// latest values; otherwise computes a new one. Each nested value is looked up
+// once per call, so a chain of n values takes n lookups.
 const readLatestEntry = (derived: DerivedImpl): Entry => {
-  const entry =
-    [derived._committed, derived._latest].find(
-      (candidate) =>
-        candidate && isCurrent(candidate, readLatestBox, readLatestEntry),
-    ) || derived._compute(readLatestBox, readLatestEntry)
-  derived._latest = entry
-  return entry
+  const found = new Map<DerivedImpl, Entry>()
+  const readNested = (nested: DerivedImpl): Entry => {
+    let entry = found.get(nested)
+    if (!entry) {
+      entry =
+        [nested._committed, nested._latest].find(
+          (candidate) =>
+            candidate && isCurrent(candidate, readLatestBox, readNested),
+        ) || nested._compute(readLatestBox, readNested)
+      nested._latest = entry
+      found.set(nested, entry)
+    }
+    return entry
+  }
+  return readNested(derived)
 }
 
 const get: Getter = <T>(source: Box<T> | Derived<T>): T => {
@@ -289,7 +298,15 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
         throw new Error('A derived value depends on itself')
       }
       const reads: Read[] = []
+      // Each box once, so nested values that share boxes don't repeat them.
       const sources: Source[] = []
+      const seen = new Set<AnyBox>()
+      const addSource = (source: Source) => {
+        if (!seen.has(source[0])) {
+          seen.add(source[0])
+          sources.push(source)
+        }
+      }
       let active = true
       // The first error get threw. React suspends a render by throwing from
       // a read, so the computation ends with it even if fn caught it, or if
@@ -303,13 +320,13 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
           if (isDerived(source)) {
             const entry = readDerived(source as unknown as DerivedImpl)
             reads.push([source as object, entry, true])
-            sources.push(...entry.sources)
+            entry.sources.forEach(addSource)
             return entry.result as V
           }
           getBoxState(source)
           const value = readBox(source as AnyBox)
           reads.push([source as object, value, false])
-          sources.push([source as AnyBox, value])
+          addSource([source as AnyBox, value])
           return value as V
         } catch (error) {
           failure ||= { error }
