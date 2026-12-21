@@ -8,6 +8,7 @@ import {
   action,
   box,
   derive,
+  subscribe,
   unstable_bindBoxApi,
   useDerived,
 } from 'zustand/chozoh'
@@ -80,9 +81,23 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     expect(view).toHaveTextContent('1')
   })
 
-  it('makes the box’s own set throw', () => {
-    const count = box(0) as unknown as { set: (value: number) => void }
-    expect(() => count.set(1)).toThrow('Write boxes with an action')
+  it('leaves the box’s own set as React’s, outside chozoh', async () => {
+    const count = box(0)
+    const reactStore = count as unknown as { set: (value: number) => void }
+    const callback = vi.fn()
+    subscribe(count, callback)
+    const Counter = () => <p>{use(count)}</p>
+    const view = await mount(<Counter />)
+    // React's own set reaches use, but not actions or subscribers.
+    await act(async () => reactStore.set(5))
+    expect(view).toHaveTextContent('5')
+    expect(action((get) => get(count))()).toBe(0)
+    expect(callback).not.toHaveBeenCalled()
+    // Writing with an action brings them back in step.
+    await act(async () => setter(count)(1))
+    expect(view).toHaveTextContent('1')
+    expect(action((get) => get(count))()).toBe(1)
+    expect(callback).toHaveBeenCalledWith(1)
   })
 
   it('shares one derived result across components and renders', async () => {

@@ -11,20 +11,24 @@ const box = unstable_bindBoxApi(
 
 const createMemoryStorage = <T>(initial: Record<string, T> = {}) => {
   const data = new Map(Object.entries(initial))
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, Set<() => void>>()
   const storage = {
     getItem: vi.fn((key: string) => data.get(key)),
     setItem: vi.fn((key: string, value: T) => {
       data.set(key, value)
     }),
     subscribe: (key: string, callback: () => void) => {
-      callbacks.set(key, callback)
-      return () => callbacks.delete(key)
+      let set = callbacks.get(key)
+      if (!set) {
+        callbacks.set(key, (set = new Set()))
+      }
+      set.add(callback)
+      return () => set.delete(callback)
     },
   }
   const changeFromOutside = (key: string, value: T) => {
     data.set(key, value)
-    callbacks.get(key)?.()
+    callbacks.get(key)?.forEach((callback) => callback())
   }
   return { storage, data, changeFromOutside }
 }
@@ -106,15 +110,29 @@ describe('withStorage', () => {
 })
 
 describe('withStorage lifetime', () => {
-  it('does nothing when called again for the same box and key', () => {
-    const { storage } = createMemoryStorage<number>()
+  it('attaches again when called again for the same box and key', () => {
+    const { storage, changeFromOutside } = createMemoryStorage<number>({
+      count: 1,
+    })
     const subscribeToStorage = vi.spyOn(storage, 'subscribe')
     const count = box(0)
     withStorage(count, 'count', { storage })
     withStorage(count, 'count', { storage })
-    write(count, 1)
-    expect(storage.setItem).toHaveBeenCalledTimes(1)
-    expect(subscribeToStorage).toHaveBeenCalledTimes(1)
+    expect(storage.getItem).toHaveBeenCalledTimes(2)
+    expect(subscribeToStorage).toHaveBeenCalledTimes(2)
+    expect(read(count)).toBe(1)
+    // The first call loaded 1 before the second attached, so neither saves.
+    expect(storage.setItem).not.toHaveBeenCalled()
+    write(count, 2)
+    expect(storage.setItem.mock.calls).toEqual([
+      ['count', 2],
+      ['count', 2],
+    ])
+    storage.setItem.mockClear()
+    changeFromOutside('count', 3)
+    expect(read(count)).toBe(3)
+    // One attachment loads and skips saving; the other saves it back once.
+    expect(storage.setItem.mock.calls).toEqual([['count', 3]])
   })
 
   it('holds the box weakly in the storage listener', () => {
@@ -170,15 +188,28 @@ describe('withStorage edge cases', () => {
     expect(Object.fromEntries(data)).toEqual({ a: 3, b: 3 })
   })
 
-  it('ignores the options of a second call for the same key', () => {
-    const first = createMemoryStorage<number>()
-    const second = createMemoryStorage<number>()
-    const count = box(0)
-    withStorage(count, 'count', { storage: first.storage })
-    withStorage(count, 'count', { storage: second.storage })
-    write(count, 1)
-    expect(first.storage.setItem).toHaveBeenCalledTimes(1)
-    expect(second.storage.setItem).not.toHaveBeenCalled()
+  it('applies the options of every call for the same key', () => {
+    const first = createMemoryStorage<string>({ theme: 'sepia' })
+    const second = createMemoryStorage<string>({ theme: 'dark' })
+    const theme = box('light')
+    withStorage(theme, 'theme', { storage: first.storage })
+    expect(read(theme)).toBe('sepia')
+    withStorage(theme, 'theme', {
+      storage: second.storage,
+      schema: themeSchema,
+    })
+    // The second call loads too, and its schema accepts 'dark'.
+    expect(read(theme)).toBe('dark')
+    write(theme, 'light')
+    expect(first.data.get('theme')).toBe('light')
+    expect(second.data.get('theme')).toBe('light')
+    // Each call reads its own storage with its own schema.
+    first.changeFromOutside('theme', 'sepia')
+    expect(read(theme)).toBe('sepia')
+    second.changeFromOutside('theme', 'sepia')
+    expect(read(theme)).toBe('sepia')
+    second.changeFromOutside('theme', 'dark')
+    expect(read(theme)).toBe('dark')
   })
 
   it('keeps the value when the key is removed elsewhere', () => {

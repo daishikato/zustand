@@ -112,12 +112,6 @@ let flushing = false
 // Each box changed since the last flush, with its value before the change.
 const changedBoxes = new Map<AnyBox, unknown>()
 
-const reportLater = (error: unknown) => {
-  queueMicrotask(() => {
-    throw error
-  })
-}
-
 // While a subscription recomputes, the boxes that failed computations read
 // before they threw.
 let failedReads: AnyBox[] | undefined
@@ -370,19 +364,11 @@ export function action<A extends unknown[], R>(
       throw new Error('An action cannot run inside derive')
     }
     startBatch()
-    let result: R
     try {
-      result = fn(get, set, ...args)
-    } catch (error) {
-      try {
-        endBatch()
-      } catch (callbackError) {
-        reportLater(callbackError)
-      }
-      throw error
+      return fn(get, set, ...args)
+    } finally {
+      endBatch()
     }
-    endBatch()
-    return result
   }
 }
 

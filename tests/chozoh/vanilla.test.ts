@@ -202,6 +202,27 @@ describe('subscribe', () => {
     expect(later).toHaveBeenCalledWith(1)
   })
 
+  it('rethrows a callback’s error over the body’s when both throw', () => {
+    const count = box(0)
+    const later = vi.fn()
+    subscribe(count, (value) => {
+      if (value === 1) {
+        throw new Error('callback')
+      }
+    })
+    subscribe(count, later)
+    const fail = action((_get, set, value: number) => {
+      set(count, value)
+      throw new Error('body')
+    })
+    expect(() => fail(1)).toThrow('callback')
+    expect(later).toHaveBeenCalledWith(1)
+    expect(action((get) => get(count))()).toBe(1)
+    // The batch ended, so the next action notifies as usual.
+    expect(() => fail(2)).toThrow('body')
+    expect(later).toHaveBeenLastCalledWith(2)
+  })
+
   it('rethrows an error from a later pass from the outermost action', () => {
     const a = box(0)
     const b = box(0)

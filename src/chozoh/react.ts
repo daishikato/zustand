@@ -44,8 +44,6 @@ type DerivedImpl = {
   _keepIfLatest(entry: Entry): void
 }
 
-const reactSet = new WeakMap<object, ReactStore['set']>()
-
 /**
  * Creates a box backed by React's experimental store. Components read it with
  * `use(box)`, and actions write it.
@@ -62,15 +60,10 @@ export const box = unstable_bindBoxApi(
         'zustand/chozoh needs unstable_createStore from an experimental React build. Server Components cannot create boxes.',
       )
     }
-    const store = createStore(initial)
-    reactSet.set(store, store.set)
-    store.set = () => {
-      throw new Error('Write boxes with an action')
-    }
-    return store
+    return createStore(initial)
   },
   (store, value) => {
-    ;(reactSet.get(store) as ReactStore['set']).call(store, value)
+    store.set(value)
   },
 ) as <T>(initial: T) => Box<T>
 

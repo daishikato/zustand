@@ -86,8 +86,6 @@ export function createJSONStorage(
 
 let defaultStorage: Storage<unknown> | undefined
 
-// The keys each box is already stored under, so a second call does nothing.
-const attachedKeys = new WeakMap<object, Set<string>>()
 // Stops listening to storage once a box is garbage-collected.
 const unsubscribeWhenCollected = new FinalizationRegistry<() => void>(
   (unsubscribe) => unsubscribe(),
@@ -123,14 +121,6 @@ export function withStorage<T>(
     storage?: Storage<unknown>
   } = {},
 ): Box<T> {
-  let keys = attachedKeys.get(box)
-  if (!keys) {
-    attachedKeys.set(box, (keys = new Set()))
-  }
-  if (keys.has(key)) {
-    return box
-  }
-  keys.add(key)
   const storage = options.storage ?? (defaultStorage ||= createJSONStorage())
   const { schema } = options
 
