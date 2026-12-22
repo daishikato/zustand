@@ -6,7 +6,9 @@ import React, {
   startTransition,
   use,
   useActionState,
+  useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   useTransition,
 } from 'react'
@@ -1033,6 +1035,58 @@ describe.skipIf(!hasStore)('experiments: React suspending through get', () => {
     expect(computes).toBe(1)
     expect(view).toHaveTextContent('user 2')
   })
+
+  // A value that throws a promise suspends the render the way a store read
+  // does, so this covers what the function can do with that error.
+  it('shows the fallback, then the value, whatever the function does with the error', async () => {
+    const gate = createGate()
+    const id = box(1)
+    let ready = false
+    const source = derive((get) => {
+      const value = get(id)
+      if (!ready) {
+        throw gate.promise
+      }
+      return value
+    })
+    const plain = derive((get) => get(source))
+    const caught = derive((get) => {
+      try {
+        return get(source)
+      } catch {
+        return -1
+      }
+    })
+    const loaded = derive(async (get) => get(source))
+    const loadedCaught = derive(async (get) => {
+      try {
+        return get(source)
+      } catch {
+        return -1
+      }
+    })
+    const nested = derive(async (get) => await get(loaded))
+    const Value = ({ of }: { of: Derived<number> }) => useDerived(of)
+    const Loaded = ({ of }: { of: Derived<Promise<number>> }) =>
+      use(useDerived(of))
+    const view = await mount(
+      [
+        <Value key="plain" of={plain} />,
+        <Value key="caught" of={caught} />,
+        <Loaded key="loaded" of={loaded} />,
+        <Loaded key="loadedCaught" of={loadedCaught} />,
+        <Loaded key="nested" of={nested} />,
+      ].map((reader) => (
+        <Suspense key={reader.key} fallback="-">
+          {reader}
+        </Suspense>
+      )),
+    )
+    expect(view).toHaveTextContent(/^-----$/)
+    ready = true
+    await gate.open()
+    expect(view).toHaveTextContent(/^11111$/)
+  })
 })
 
 describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
@@ -1397,6 +1451,75 @@ describe.skipIf(!hasStore)('experiments: first readers', () => {
     await act(async () => setMode('visible'))
     expect(view).toHaveTextContent('tick 44:4user 2')
     expect([computes, requests]).toEqual([2, [1, 2]])
+  })
+})
+
+describe.skipIf(!hasStore)('experiments: storage in an effect', () => {
+  const { Activity } = React as unknown as {
+    Activity: React.ComponentType<{
+      mode: 'visible' | 'hidden'
+      children: React.ReactNode
+    }>
+  }
+  // Mounts a component that makes a box and attaches storage in an effect,
+  // then hides and shows it once.
+  const mountHideShow = async (useAttach: (draft: Box<string>) => void) => {
+    let draft!: Box<string>
+    const Draft = () => {
+      const [state] = useState(() => box(''))
+      draft = state
+      useAttach(state)
+      return <p>{use(state)}</p>
+    }
+    const { container, show } = createContainer()
+    for (const mode of ['visible', 'hidden', 'visible'] as const) {
+      await act(async () =>
+        show(
+          <Activity mode={mode}>
+            <Draft />
+          </Activity>,
+        ),
+      )
+    }
+    return { view: container, draft }
+  }
+  const createStorage = () => ({
+    getItem: (): string | undefined => 'stored',
+    setItem: vi.fn<(key: string, value: string) => void>(),
+  })
+
+  it('attaches again each time the effect runs again, and saves the same value each time', async () => {
+    const storage = createStorage()
+    const { view, draft } = await mountHideShow((state) => {
+      useEffect(() => {
+        withStorage(state, 'draft', { storage })
+      }, [state])
+    })
+    expect(view).toHaveTextContent('stored')
+    storage.setItem.mockClear()
+    await act(async () => setter(draft)('new'))
+    expect(view).toHaveTextContent('new')
+    expect(storage.setItem.mock.calls).toEqual([
+      ['draft', 'new'],
+      ['draft', 'new'],
+    ])
+  })
+
+  it('attaches once with a ref as the guard', async () => {
+    const storage = createStorage()
+    const { view, draft } = await mountHideShow((state) => {
+      const attached = useRef(false)
+      useEffect(() => {
+        if (!attached.current) {
+          attached.current = true
+          withStorage(state, 'draft', { storage })
+        }
+      }, [state])
+    })
+    expect(view).toHaveTextContent('stored')
+    await act(async () => setter(draft)('new'))
+    expect(view).toHaveTextContent('new')
+    expect(storage.setItem.mock.calls).toEqual([['draft', 'new']])
   })
 })
 
