@@ -118,30 +118,26 @@ const keepInFlight = (entry: Entry): void => {
   getStep(...key).entry = entry
 }
 
+// Calls fn once per key.
+const once = <K, V>(fn: (key: K) => V): ((key: K) => V) => {
+  const results = new Map<K, V>()
+  return (key) => {
+    if (!results.has(key)) {
+      results.set(key, fn(key))
+    }
+    return results.get(key) as V
+  }
+}
+
 // Finds a result that holds for this render's version, or computes one.
-// Every `use` call here runs while `useDerived` runs. Within one call, each
-// box is read with `use` once and each nested value is looked up once, so a
-// chain of n values takes n lookups.
+// The only `use` call is here, and it runs only while this hook runs: `get`
+// calls it while a derived function computes. Each box is read once and each
+// nested value is looked up once, so a chain of n values takes n lookups.
 function useEntry(derived: DerivedImpl): Entry {
-  const values = new Map<AnyBox<unknown>, unknown>()
-  const found = new Map<DerivedImpl, Entry>()
   // A derived value may read a box of another binding, which `use` rejects at
   // runtime.
-  const useRead = (source: AnyBox<unknown>): unknown => {
-    if (!values.has(source)) {
-      values.set(source, React.use(source as Box<unknown>))
-    }
-    return values.get(source)
-  }
-  const useNested = (nested: DerivedImpl): Entry => {
-    let entry = found.get(nested)
-    if (!entry) {
-      entry = findEntry(nested)
-      found.set(nested, entry)
-    }
-    return entry
-  }
-  const findEntry = (target: DerivedImpl): Entry => {
+  const readBox: ReadBox = once((source) => React.use(source as Box<unknown>))
+  const readDerived: ReadDerived = once((target) => {
     // Effects never run on the server, so a server render never commits.
     // Until a value has committed, renders neither read nor keep its latest
     // result, which may come from outside render. Module-level values then
@@ -149,23 +145,23 @@ function useEntry(derived: DerivedImpl): Entry {
     const committed = target._committed
     if (committed) {
       for (const candidate of [committed, target._latest]) {
-        if (candidate && target._isCurrent(candidate, useRead, useNested)) {
+        if (candidate && target._isCurrent(candidate, readBox, readDerived)) {
           return candidate
         }
       }
     }
-    const inFlight = findInFlight(target, useRead, useNested)
+    const inFlight = findInFlight(target, readBox, readDerived)
     if (inFlight) {
       return inFlight
     }
-    const entry = target._compute(useRead, useNested)
+    const entry = target._compute(readBox, readDerived)
     keepInFlight(entry)
     if (committed) {
       target._keepIfLatest(entry)
     }
     return entry
-  }
-  return useNested(derived)
+  })
+  return readDerived(derived)
 }
 
 // Each entry once, so values that share nested values commit them once.
