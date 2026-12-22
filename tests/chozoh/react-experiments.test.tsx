@@ -1214,6 +1214,53 @@ describe.skipIf(!hasStore)('experiments: guessed values', () => {
     expect(computed).toEqual([2, 1, 2])
   })
 
+  it('drops a result computed from the values of two versions', async () => {
+    const both = box(false)
+    const a = box(1)
+    const b = box(1)
+    const gate = createGate()
+    const computed: string[] = []
+    const label = derive((get) => {
+      const value = get(both) ? `${get(a)}-${get(b)}` : `${get(a)}`
+      computed.push(value)
+      return value
+    })
+    const Holder = () => {
+      const value = use(a)
+      if (value === 2) {
+        use(gate.promise)
+      }
+      return null
+    }
+    const shown: string[] = []
+    const Label = () => {
+      const value = useDerived(label)
+      useEffect(() => {
+        shown.push(value)
+      }, [value])
+      return <b>{value}</b>
+    }
+    const view = await mount(
+      <Suspense fallback="loading">
+        <Holder />
+        <Label />
+      </Suspense>,
+    )
+    const setBoth = action((_get, set) => {
+      set(a, 2)
+      set(b, 2)
+    })
+    await act(async () => setBoth())
+    computed.length = 0
+    await act(async () => setter(both)(true))
+    expect(view).toHaveTextContent(/^1-1$/)
+    // a is read at the version shown, b is guessed at its latest value.
+    expect(computed.slice(0, 2)).toEqual(['1-2', '1-1'])
+    await gate.open()
+    expect(view).toHaveTextContent(/^2-2$/)
+    expect(shown).toEqual(['1', '1-1', '2-2'])
+  })
+
   it('ignores an error from a latest value the render does not show', async () => {
     const { view, computed } = await mountDuringWrite((id) => {
       if (id === 2) {
