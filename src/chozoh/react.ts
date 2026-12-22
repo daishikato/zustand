@@ -122,7 +122,12 @@ const keepInFlight = (entry: Entry): void => {
 
 // Finds a result that holds for the values readBox gives, or computes one.
 // Each nested value is looked up once, so a chain of n values takes n lookups.
-const findEntry = (derived: DerivedImpl, readBox: ReadBox): Entry => {
+// Results computed here are added to computed.
+const findEntry = (
+  derived: DerivedImpl,
+  readBox: ReadBox,
+  computed: Entry[],
+): Entry => {
   const found = new Map<DerivedImpl, Entry>()
   const find = (target: DerivedImpl): Entry => {
     // Effects never run on the server, so a server render never commits.
@@ -142,6 +147,7 @@ const findEntry = (derived: DerivedImpl, readBox: ReadBox): Entry => {
       return inFlight
     }
     const entry = target._compute(readBox, readDerived)
+    computed.push(entry)
     keepInFlight(entry)
     if (committed) {
       target._keepIfLatest(entry)
@@ -193,27 +199,36 @@ export function useDerived<T>(derived: Derived<T>): T {
   let found: Entry | undefined
   while (!found) {
     const guesses = new Map<AnyBox<unknown>, unknown>()
+    const computed: Entry[] = []
     let failure: { error: unknown } | undefined
     try {
-      found = findEntry(impl, (source) => {
+      const readBox: ReadBox = (source) => {
         if (shown.has(source)) {
           return shown.get(source)
         }
         const latest = impl._readLatestBox(source)
         guesses.set(source, latest)
         return latest
-      })
+      }
+      found = findEntry(impl, readBox, computed)
     } catch (error) {
       failure = { error }
     }
+    let isWrong = false
     for (const [source, guess] of guesses) {
       const value = React.use(source as Box<unknown>)
       shown.set(source, value)
       if (!Object.is(value, guess)) {
-        found = failure = undefined
+        isWrong = true
       }
     }
-    if (failure) {
+    if (isWrong) {
+      found = undefined
+      // Nothing else handles a rejection of a dropped result.
+      computed.forEach((entry) => {
+        Promise.resolve(entry.result).catch(() => {})
+      })
+    } else if (failure) {
       throw failure.error
     }
   }

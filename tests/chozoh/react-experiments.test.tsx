@@ -1214,6 +1214,60 @@ describe.skipIf(!hasStore)('experiments: guessed values', () => {
     expect(computed).toEqual([2, 1, 2])
   })
 
+  it('handles a rejection of a dropped result', async () => {
+    const listeners = process.listeners('unhandledRejection')
+    const unhandled = vi.fn()
+    process.removeAllListeners('unhandledRejection')
+    process.on('unhandledRejection', unhandled)
+    const id = box(1)
+    const gate = createGate()
+    const requests: number[] = []
+    const user = derive(async (get) => {
+      const value = get(id)
+      requests.push(value)
+      if (value === 2) {
+        throw new Error('not shown')
+      }
+      return `user ${value}`
+    })
+    const page = derive((get) => ({ user: get(user) }))
+    let show = () => {}
+    const Holder = () => {
+      const value = use(id)
+      if (value === 2) {
+        use(gate.promise)
+      }
+      return <i>{value}:</i>
+    }
+    const Page = () => <b>{use(useDerived(page).user)}</b>
+    const App = () => {
+      const [shown, setShown] = useState(false)
+      show = () => setShown(true)
+      return (
+        <>
+          <Suspense fallback="loading">
+            <Holder />
+          </Suspense>
+          {shown && (
+            <Suspense fallback="loading">
+              <Page />
+            </Suspense>
+          )}
+        </>
+      )
+    }
+    const view = await mount(<App />)
+    await act(async () => setter(id)(2))
+    await act(async () => show())
+    // Node reports unhandled rejections after microtasks.
+    await new Promise((resolve) => setTimeout(resolve))
+    process.removeAllListeners('unhandledRejection')
+    listeners.forEach((listener) => process.on('unhandledRejection', listener))
+    expect(view).toHaveTextContent('1:user 1')
+    expect(requests.slice(0, 2)).toEqual([2, 1])
+    expect(unhandled).not.toHaveBeenCalled()
+  })
+
   it('drops a result computed from the values of two versions', async () => {
     const both = box(false)
     const a = box(1)
