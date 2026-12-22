@@ -46,6 +46,10 @@ type DerivedImpl = {
   _readLatestBox: ReadBox
 }
 
+// React's own `set` of each box. Called directly, it would change what `use`
+// shows but not what actions and subscribers see, so the public one throws.
+const reactSet = new WeakMap<object, ReactStore['set']>()
+
 /**
  * Creates a box backed by React's experimental store. Components read it with
  * `use(box)`, and actions write it.
@@ -62,10 +66,15 @@ export const box = unstable_bindBoxApi(
         'zustand/chozoh needs unstable_createStore from an experimental React build. Server Components cannot create boxes.',
       )
     }
-    return createStore(initial)
+    const store = createStore(initial)
+    reactSet.set(store, store.set)
+    store.set = () => {
+      throw new Error('Write boxes with an action')
+    }
+    return store
   },
   (store, value) => {
-    store.set(value)
+    ;(reactSet.get(store) as ReactStore['set']).call(store, value)
   },
 ) as <T>(initial: T) => Box<T>
 

@@ -89,23 +89,24 @@ describe.skipIf(!hasStore)('zustand/chozoh with React', () => {
     expect(view).toHaveTextContent('1')
   })
 
-  it('leaves the box’s own set as React’s, outside chozoh', async () => {
+  it('makes the box’s own set throw, and changes nothing', async () => {
     const count = box(0)
     const reactStore = count as unknown as { set: (value: number) => void }
     const callback = vi.fn()
     subscribe(count, callback)
     const Counter = () => <p>{use(count)}</p>
     const view = await mount(<Counter />)
-    // React's own set reaches use, but not actions or subscribers.
-    await act(async () => reactStore.set(5))
-    expect(view).toHaveTextContent('5')
+    await act(async () => {
+      expect(() => reactStore.set(5)).toThrow('Write boxes with an action')
+    })
+    expect(view).toHaveTextContent('0')
     expect(action((get) => get(count))()).toBe(0)
     expect(callback).not.toHaveBeenCalled()
-    // Writing with an action brings them back in step.
+    // An action still writes all three.
     await act(async () => setter(count)(1))
     expect(view).toHaveTextContent('1')
     expect(action((get) => get(count))()).toBe(1)
-    expect(callback).toHaveBeenCalledWith(1)
+    expect(callback).toHaveBeenCalledExactlyOnceWith(1)
   })
 
   it('reports a derived value’s result to React DevTools', async () => {
