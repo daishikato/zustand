@@ -32,6 +32,7 @@ type Entry = {
     value: unknown,
     isDerived: boolean,
   ])[]
+  readonly sources: readonly (readonly [box: AnyBox<unknown>, value: unknown])[]
   readonly result: unknown
 }
 type ReadBox = (box: AnyBox<unknown>) => unknown
@@ -42,6 +43,7 @@ type DerivedImpl = {
   _compute(readBox: ReadBox, readDerived: ReadDerived): Entry
   _isCurrent(entry: Entry, readBox: ReadBox, readDerived: ReadDerived): boolean
   _keepIfLatest(entry: Entry): void
+  _readLatestBox: ReadBox
 }
 
 /**
@@ -87,8 +89,8 @@ const NEGATIVE_ZERO = {}
 const toKey = (value: unknown): unknown =>
   Object.is(value, -0) ? NEGATIVE_ZERO : value
 
-// Follows the reads earlier computations made, in order, reading each source
-// at this render's version, as the slot check does.
+// Follows the reads earlier computations made, in order, as the slot check
+// does.
 const findInFlight = (
   derived: DerivedImpl,
   readBox: ReadBox,
@@ -118,26 +120,11 @@ const keepInFlight = (entry: Entry): void => {
   getStep(...key).entry = entry
 }
 
-// Calls fn once per key.
-const once = <K, V>(fn: (key: K) => V): ((key: K) => V) => {
-  const results = new Map<K, V>()
-  return (key) => {
-    if (!results.has(key)) {
-      results.set(key, fn(key))
-    }
-    return results.get(key) as V
-  }
-}
-
-// Finds a result that holds for this render's version, or computes one.
-// The only `use` call is here, and it runs only while this hook runs: `get`
-// calls it while a derived function computes. Each box is read once and each
-// nested value is looked up once, so a chain of n values takes n lookups.
-function useEntry(derived: DerivedImpl): Entry {
-  // A derived value may read a box of another binding, which `use` rejects at
-  // runtime.
-  const readBox: ReadBox = once((source) => React.use(source as Box<unknown>))
-  const readDerived: ReadDerived = once((target) => {
+// Finds a result that holds for the values readBox gives, or computes one.
+// Each nested value is looked up once, so a chain of n values takes n lookups.
+const findEntry = (derived: DerivedImpl, readBox: ReadBox): Entry => {
+  const found = new Map<DerivedImpl, Entry>()
+  const find = (target: DerivedImpl): Entry => {
     // Effects never run on the server, so a server render never commits.
     // Until a value has committed, renders neither read nor keep its latest
     // result, which may come from outside render. Module-level values then
@@ -160,7 +147,15 @@ function useEntry(derived: DerivedImpl): Entry {
       target._keepIfLatest(entry)
     }
     return entry
-  })
+  }
+  const readDerived: ReadDerived = (target) => {
+    let entry = found.get(target)
+    if (!entry) {
+      entry = find(target)
+      found.set(target, entry)
+    }
+    return entry
+  }
   return readDerived(derived)
 }
 
@@ -184,7 +179,45 @@ const commit = (entry: Entry, done = new Set<Entry>()): void => {
  * and the last committed one is kept until its sources change.
  */
 export function useDerived<T>(derived: Derived<T>): T {
-  const entry = useEntry(derived as unknown as DerivedImpl)
+  const impl = derived as unknown as DerivedImpl
+  // React allows `use` in the body of a hook, not in a callback, so the
+  // derived function can't call it. The boxes of the last committed result
+  // are read first. Any other box is guessed at its latest value, then read,
+  // and a wrong guess starts over with the value read.
+  const shown = new Map<AnyBox<unknown>, unknown>()
+  // A derived value may read a box of another binding, which `use` rejects at
+  // runtime.
+  for (const [source] of impl._committed?.sources ?? []) {
+    shown.set(source, React.use(source as Box<unknown>))
+  }
+  let found: Entry | undefined
+  while (!found) {
+    const guesses = new Map<AnyBox<unknown>, unknown>()
+    let failure: { error: unknown } | undefined
+    try {
+      found = findEntry(impl, (source) => {
+        if (shown.has(source)) {
+          return shown.get(source)
+        }
+        const latest = impl._readLatestBox(source)
+        guesses.set(source, latest)
+        return latest
+      })
+    } catch (error) {
+      failure = { error }
+    }
+    for (const [source, guess] of guesses) {
+      const value = React.use(source as Box<unknown>)
+      shown.set(source, value)
+      if (!Object.is(value, guess)) {
+        found = failure = undefined
+      }
+    }
+    if (failure) {
+      throw failure.error
+    }
+  }
+  const entry = found
   React.useLayoutEffect(() => {
     commit(entry)
   }, [entry])

@@ -1090,13 +1090,18 @@ describe.skipIf(!hasStore)('experiments: React suspending through get', () => {
 })
 
 describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
-  // A component reads every box its cache checks read, so a check must not
-  // read a box the computation would not read.
+  // A render reads the boxes of the last committed result first. The render
+  // that switches the branch still reads the old branch's box, so one more
+  // write to that box renders the component again, without a compute.
   it('stops reading a box once the branch that read it is not taken', async () => {
     const selected = box('a')
     const a = box(1)
     const b = box(2)
-    const value = derive((get) => (get(selected) === 'a' ? get(a) : get(b)))
+    let computes = 0
+    const value = derive((get) => {
+      computes++
+      return get(selected) === 'a' ? get(a) : get(b)
+    })
     let viewCalls = 0
     const View = () => {
       viewCalls++
@@ -1106,8 +1111,12 @@ describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
     await act(async () => setter(selected)('b'))
     expect(view).toHaveTextContent('2')
     const callsBefore = viewCalls
+    const computesBefore = computes
     await act(async () => setter(a)(10))
-    expect(viewCalls).toBe(callsBefore)
+    expect(viewCalls).toBe(callsBefore + 1)
+    await act(async () => setter(a)(20))
+    expect(viewCalls).toBe(callsBefore + 1)
+    expect(computes).toBe(computesBefore)
   })
 
   it('stops reading a box once a nested value no longer leads to it', async () => {
@@ -1115,7 +1124,11 @@ describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
     const a = box(1)
     const b = box(2)
     const branch = derive((get) => get(selected))
-    const value = derive((get) => (get(branch) === 'a' ? get(a) : get(b)))
+    let computes = 0
+    const value = derive((get) => {
+      computes++
+      return get(branch) === 'a' ? get(a) : get(b)
+    })
     let viewCalls = 0
     const View = () => {
       viewCalls++
@@ -1125,8 +1138,91 @@ describe.skipIf(!hasStore)('experiments: what a cache check reads', () => {
     await act(async () => setter(selected)('b'))
     expect(view).toHaveTextContent('2')
     const callsBefore = viewCalls
+    const computesBefore = computes
     await act(async () => setter(a)(10))
-    expect(viewCalls).toBe(callsBefore)
+    expect(viewCalls).toBe(callsBefore + 1)
+    await act(async () => setter(a)(20))
+    expect(viewCalls).toBe(callsBefore + 1)
+    expect(computes).toBe(computesBefore)
+  })
+})
+
+// React allows use only in a hook's body, so useDerived computes from chozoh's
+// latest values, then reads the boxes with use to check them.
+describe.skipIf(!hasStore)('experiments: guessed values', () => {
+  // Shows a derived value for the first time while a write to its box is
+  // suspended, so the screen shows an older value than the latest.
+  const mountDuringWrite = async (fn: (id: number) => string) => {
+    const id = box(1)
+    const gate = createGate()
+    const computed: number[] = []
+    const label = derive((get) => {
+      const value = get(id)
+      computed.push(value)
+      return fn(value)
+    })
+    let show = () => {}
+    const Holder = () => {
+      const value = use(id)
+      if (value === 2) {
+        use(gate.promise)
+      }
+      return <i>{value}:</i>
+    }
+    const Label = () => <b>{useDerived(label)}</b>
+    const App = () => {
+      const [shown, setShown] = useState(false)
+      show = () => setShown(true)
+      return (
+        <>
+          <Suspense fallback="loading">
+            <Holder />
+          </Suspense>
+          {shown && <Label />}
+        </>
+      )
+    }
+    const view = await mount(<App />)
+    await act(async () => setter(id)(2))
+    await act(async () => show())
+    return { view, gate, computed }
+  }
+
+  it('computes once on mount and once per write, whatever the number of boxes', async () => {
+    const boxes = [box(1), box(2), box(3)] as const
+    let computes = 0
+    const sum = derive((get) => {
+      computes++
+      return boxes.reduce((total, b) => total + get(b), 0)
+    })
+    const Sum = () => <p>{useDerived(sum)}</p>
+    const view = await mount(<Sum />)
+    expect(view).toHaveTextContent('6')
+    expect(computes).toBe(1)
+    await act(async () => setter(boxes[0])(10))
+    expect(view).toHaveTextContent('15')
+    expect(computes).toBe(2)
+  })
+
+  it('computes for the latest value too when a first reader shows an older one', async () => {
+    const { view, gate, computed } = await mountDuringWrite((id) => `n${id}`)
+    expect(view).toHaveTextContent('1:n1')
+    // The guess, the value shown, then the suspended write's own render.
+    expect(computed).toEqual([2, 1, 2])
+    await gate.open()
+    expect(view).toHaveTextContent('2:n2')
+    expect(computed).toEqual([2, 1, 2])
+  })
+
+  it('ignores an error from a latest value the render does not show', async () => {
+    const { view, computed } = await mountDuringWrite((id) => {
+      if (id === 2) {
+        throw new Error('not shown')
+      }
+      return `n${id}`
+    })
+    expect(view).toHaveTextContent('1:n1')
+    expect(computed).toEqual([2, 1, 2])
   })
 })
 
@@ -1541,15 +1637,13 @@ describe.skipIf(!hasStore || !debugTools)('experiments: React DevTools', () => {
     expect(inspectHooks(container, Counter)).toEqual([
       { name: 'Store', value: 2, subHooks: [] },
     ])
-    // With the default stack depth, the reads inside useDerived are too deep
-    // for DevTools to place under it, so they show beside it.
     expect(inspectHooks(container, Total)).toEqual([
-      { name: 'Store', value: 100, subHooks: [] },
-      { name: 'Store', value: 2, subHooks: [] },
       {
         name: 'Derived',
         value: { total: 200 },
         subHooks: [
+          { name: 'Store', value: 100, subHooks: [] },
+          { name: 'Store', value: 2, subHooks: [] },
           { name: 'LayoutEffect', value: expect.any(Function), subHooks: [] },
         ],
       },

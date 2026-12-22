@@ -44,6 +44,8 @@ type DerivedImpl = {
   _isCurrent(entry: Entry, readBox: ReadBox, readDerived: ReadDerived): boolean
   // Keeps entry in _latest if it was computed from the latest box values.
   _keepIfLatest(entry: Entry): void
+  // The latest value of a box, as actions and subscriptions see it.
+  _readLatestBox: ReadBox
 }
 type ReadBox = (box: AnyBox) => unknown
 type ReadDerived = (derived: DerivedImpl) => Entry
@@ -302,9 +304,9 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
         }
       }
       let active = true
-      // The first error get threw. React suspends a render by throwing from
-      // a read, so the computation ends with it even if fn caught it, or if
-      // fn is async and turned it into a rejected promise.
+      // The first error get threw. A read that threw gave no value to record,
+      // so no result can be kept: the computation ends with this error even
+      // if fn caught it, or is async and turned it into a rejected promise.
       let failure: { error: unknown } | undefined
       const getInDerive = <V>(source: Box<V> | Derived<V>): V => {
         if (!active) {
@@ -347,6 +349,7 @@ export function derive<T>(fn: (get: Getter) => T): Derived<T> {
     },
     _isCurrent: isCurrent,
     _keepIfLatest: keepIfLatest,
+    _readLatestBox: readLatestBox,
   } as DerivedImpl
   deriveds.add(derived)
   return derived as unknown as Derived<T>
