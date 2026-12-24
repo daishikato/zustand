@@ -34,6 +34,8 @@ The package only has ES modules. Current bundlers need no change, and the suppor
   }
   ```
 
+  This setting needs a transformer that converts JavaScript files to CommonJS, such as `babel-jest` with [`@babel/preset-env`](https://jestjs.io/docs/getting-started#using-babel).
+
 - **React Native** resolves the `exports` field of a package by default from version 0.79. On 0.72 to 0.78, turn it on. Without it, only `zustand` resolves, and other entry points such as `zustand/middleware` don't.
 
   ```js title="metro.config.js"
