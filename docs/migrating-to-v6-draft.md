@@ -30,7 +30,7 @@ The package only has ES modules. Current bundlers need no change, and the suppor
 
   ```js title="jest.config.js"
   module.exports = {
-    transformIgnorePatterns: ['/node_modules/(?!zustand/)'],
+    transformIgnorePatterns: ['/node_modules/(?!(.pnpm|zustand)/)'],
   }
   ```
 
