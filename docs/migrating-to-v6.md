@@ -71,7 +71,7 @@ Replace `createWithEqualityFn` with `create`, and `useStoreWithEqualityFn` with 
 
 #### Using `shallow`
 
-Wrap the selector in the [`useShallow`](../hooks/use-shallow.md) hook:
+Wrap the selector in the [`useShallow`](https://zustand.docs.pmnd.rs/reference/hooks/use-shallow) hook:
 
 ```js
 // v5
@@ -155,12 +155,16 @@ It takes a store from `createStore`, or a hook from `create`:
 const treats = useBearStore((state) => state.treats, compare)
 
 // v6
-const treats = useStoreWithEqualityFn(useBearStore, (state) => state.treats, compare)
+const treats = useStoreWithEqualityFn(
+  useBearStore,
+  (state) => state.treats,
+  compare,
+)
 ```
 
 #### Using no equality function
 
-With `create` and `useStore`, a selector that returns a new reference each time may cause infinite loops. See [Requiring stable selector outputs](./migrating-to-v5.md#requiring-stable-selector-outputs) in the v5 migration guide.
+With `create` and `useStore`, a selector that returns a new reference each time may cause infinite loops. See [Requiring stable selector outputs](https://zustand.docs.pmnd.rs/reference/migrations/migrating-to-v5#requiring-stable-selector-outputs) in the v5 migration guide.
 
 ## Links
 
