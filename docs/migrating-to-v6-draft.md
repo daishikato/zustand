@@ -42,7 +42,7 @@ The package only has ES modules. Current bundlers need no change, and the suppor
   config.resolver.unstable_enablePackageExports = true
   ```
 
-- **TypeScript** reports error TS1479 in a file that compiles to CommonJS if `module` is `node16` or `node18`. Use `nodenext` from TypeScript 5.8, `node20` from TypeScript 5.9, or `commonjs`.
+- **TypeScript** reports error TS1479 in a file that compiles to CommonJS if `module` is `node16` or `node18`, or `nodenext` before TypeScript 5.8. Use `nodenext` from TypeScript 5.8, `node20` from TypeScript 5.9, or `commonjs`.
 
 ### ES2020 syntax
 
@@ -163,6 +163,8 @@ const treats = useStoreWithEqualityFn(
   compare,
 )
 ```
+
+If you passed the function to `createWithEqualityFn` as the default, pass it in each call instead.
 
 #### Using no equality function
 
